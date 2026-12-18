@@ -185,7 +185,16 @@ final class Viewer: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.cancelOpen()
         return nil
       }
-      if self.library != nil { return e }
+      if let library = self.library {
+        if (e.keyCode == 36 || e.keyCode == 76)
+          && e.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
+          && self.window.attachedSheet == nil
+        {
+          if !e.isARepeat && !library.isLoading { library.startFirst() }
+          return nil
+        }
+        return e
+      }
       self.userActivity()
       if e.keyCode == 3
         && e.modifierFlags.intersection([.command, .shift, .option, .control]) == .shift
@@ -250,26 +259,32 @@ final class Viewer: NSObject, NSApplicationDelegate, NSWindowDelegate {
     current = nil
     window.representedURL = nil
     window.title = "AV1 Player"
-    if !window.styleMask.contains(.fullScreen) {
-      window.setContentSize(NSSize(width: 650, height: 394))
-      window.center()
-    }
+    window.titleVisibility = .hidden
+    window.titlebarAppearsTransparent = true
+    window.styleMask.insert(.fullSizeContentView)
+    window.appearance = NSAppearance(named: .darkAqua)
+    window.backgroundColor = .black
+    window.contentMinSize = NSSize(width: 520, height: 295)
     let home = LibraryView(frame: container.bounds)
     home.play = { [weak self] url in self?.open(url) }
     home.browse = { [weak self] in self?.choose() }
+    home.resized = { [weak self, weak home] in
+      guard let self, let home, !self.window.styleMask.contains(.fullScreen) else { return }
+      self.window.setContentSize(home.preferredSize)
+      self.window.center()
+    }
     video.isHidden = true
     container.addSubview(home)
     library = home
-    window.titleVisibility = .hidden
-    window.titlebarAppearsTransparent = true
-    window.appearance = NSAppearance(named: .darkAqua)
-    window.backgroundColor = NSColor(srgbRed: 0.15, green: 0.14, blue: 0.215, alpha: 1)
+    home.resized?()
   }
   private func presentPlayer() {
     guard library != nil else { return }
     library?.removeFromSuperview()
     library = nil
     video.isHidden = false
+    window.styleMask.remove(.fullSizeContentView)
+    window.minSize = NSSize(width: 540, height: 370)
     window.titleVisibility = .visible
     window.titlebarAppearsTransparent = false
     window.appearance = nil
@@ -330,6 +345,18 @@ final class Viewer: NSObject, NSApplicationDelegate, NSWindowDelegate {
           !Self.trial
         {
           RecentVideos.remember(url, size: size, fps: fps, seconds: duration.seconds, bytes: bytes)
+          if !Preview.exists(url) {
+            let time = duration.seconds.isFinite ? max(0, min(3, duration.seconds * 0.1)) : 0
+            if let movie = self.film {
+              movie.capturePreview = { pts, frame in
+                guard pts >= time else { return false }
+                Preview.cache(CIImage(cvPixelBuffer: frame), for: url)
+                return true
+              }
+            } else {
+              Preview.generate(for: asset, seconds: time)
+            }
+          }
         }
       } catch {
         if !Task.isCancelled {

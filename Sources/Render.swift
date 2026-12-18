@@ -94,6 +94,7 @@ final class Movie {
   }
   private var waitingForJump = false
   var failed: ((String) -> Void)?
+  var capturePreview: ((Double, CVPixelBuffer) -> Bool)?
   var lastPTS = 0.0, submitted = 0, dropped = 0, refills = 0, jumps = 0, firstPTS = Double.nan
   var info = ""
   init(asset: AVURLAsset, track: AVAssetTrack, view: NSView) throws {
@@ -255,6 +256,9 @@ final class Movie {
         info =
           "\(CVPixelBufferGetPixelFormatType(buf)) \(CVPixelBufferGetWidth(buf))x\(CVPixelBufferGetHeight(buf)) \(CVBufferCopyAttachments(buf,.shouldPropagate) as Any)"
         firstPTS = pts
+      }
+      if let capturePreview, let buf = f.imageBuffer, capturePreview(pts, buf) {
+        self.capturePreview = nil
       }
       screen.enqueue(f)
       lastPTS = pts

@@ -20,7 +20,9 @@ The first build downloads [dav1d 1.5.4](https://code.videolan.org/videolan/dav1d
 
 ## Choose a video
 
-Click **打开文件…** (⌘O), drop a file onto the chooser, or select a recent item. The app stores up to 12 paths with display details in local preferences. **清除记录** clears this history and keeps the videos. If you move a file or macOS needs you to select it again, use ⌘O.
+Click the large cover or press Return to play the most recent video. Scroll through the other covers below it. Choose **打开视频…** (⌘O) or drop a video onto the window to open another file. If a file moves, select it again with ⌘O.
+
+The app keeps up to 12 file paths and display details in local preferences. It caches small JPEG covers locally, using an already-decoded frame during custom playback or AVFoundation on the native path. A film symbol appears until a preview is available. Right-click a cover or use **…** to reveal the file in Finder, remove its history entry, or clear the list. Removing an entry clears its cached preview and keeps the original file.
 
 | Key | Action |
 | --- | --- |
