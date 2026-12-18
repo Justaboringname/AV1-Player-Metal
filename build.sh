@@ -31,8 +31,9 @@ import json
 kernel = Path('Sources/lf10.metal').read_text()
 Path('.build/LF.inc').write_text(kernel[:kernel.index('#include')] + 'static NSString *lfKernel=@' + json.dumps(kernel) + ';\n')
 HEADER
-swift Scripts/icon.swift .build/Cinema.iconset
-iconutil -c icns .build/Cinema.iconset -o .build/Cinema.icns
+swiftc -O Scripts/icon.swift -o .build/draw-icon
+.build/draw-icon .build/Glass.iconset
+iconutil -c icns .build/Glass.iconset -o .build/Glass.icns
 clang -DPIPE -O3 -fobjc-arc -fblocks -I.build -I.build/dav1d-1.5.4/include -c Sources/Codec.m -o .build/Codec.o
 swiftc -O -suppress-warnings -parse-as-library -import-objc-header Sources/Codec.h \
     Sources/Render.swift Sources/Viewer.swift Sources/Library.swift Sources/Preview.swift Sources/PlaybackBar.swift .build/Codec.o \

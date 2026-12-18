@@ -15,11 +15,11 @@ info = dict(
     CFBundleName="AV1 Player",
     CFBundleExecutable="AV1Player",
     CFBundlePackageType="APPL",
-    CFBundleVersion="6",
-    CFBundleShortVersionString="1.3.2",
+    CFBundleVersion="7",
+    CFBundleShortVersionString="1.3.3",
     NSHighResolutionCapable=True,
     LSMinimumSystemVersion="14.0",
-    CFBundleIconFile="Cinema.icns",
+    CFBundleIconFile="Glass.icns",
     NSDocumentsFolderUsageDescription="打开你从文件选择器或最近记录中选择的视频。",
     CFBundleDocumentTypes=[dict(
         CFBundleTypeName="Video",
@@ -38,7 +38,7 @@ with tempfile.TemporaryDirectory(dir=build) as tmp:
     (contents / "Info.plist").write_bytes(plistlib.dumps(info))
     shutil.copyfile(build / "AV1Player", exe)
     exe.chmod(0o755)
-    shutil.copyfile(build / "Cinema.icns", resources / "Cinema.icns")
+    shutil.copyfile(build / "Glass.icns", resources / "Glass.icns")
     shutil.copyfile(root / "Licenses/dav1d.txt", resources / "dav1d-license.txt")
     shutil.copyfile(root / "LICENSE", resources / "LICENSE.txt")
     notice = (root / "Sources/lf10.metal").read_text().split("*/", 1)[0] + "*/\n"
