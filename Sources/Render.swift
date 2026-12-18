@@ -277,7 +277,7 @@ final class Movie {
         preroll = false
         resumed = lastWall
         autoStart = false
-        player.playImmediately(atRate: 1)
+        player.playImmediately(atRate: player.defaultRate)
       }
       return
     }

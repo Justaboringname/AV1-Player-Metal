@@ -6,7 +6,29 @@ import VideoToolbox
 @main
 final class Viewer: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private static let trial = CommandLine.arguments.contains("--playback-check")
+  private static let fullScreenCheck = trial && CommandLine.arguments.contains("--check-fullscreen")
   private var window: NSWindow!
+  private var playbackBar: PlaybackBar?
+  private var player: AVPlayer? { film?.player ?? video.player }
+  private func stopPlayback() {
+    observer = nil
+    playbackBar?.removeFromSuperview()
+    playbackBar = nil
+    video.player?.pause()
+    video.player = nil
+    film?.stop()
+    film = nil
+    controlsHidden = false
+    wasPlaying = false
+    dragging = false
+    video.controlsStyle = .floating
+    video.showsFullScreenToggleButton = true
+    video.isHidden = true
+  }
+  private func switchFullScreen() {
+    userActivity()
+    window.toggleFullScreen(nil)
+  }
   private var video: AVPlayerView!
   private var requested: URL?
   private var loading: Task<Void, Never>?
@@ -31,25 +53,9 @@ final class Viewer: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private func visibility(_ visible: Bool) {
     guard controlsHidden == visible else { return }
     controlsHidden = !visible
-    if let picture = film?.surface, let overlay = video.contentOverlayView,
-      let host = video.superview
-    {
-      // AVKit can retain a separate blur surface after .none. Hide the
-      // complete audio controls, keeping the renderer in the same window.
-      let target = visible ? overlay : host
-      if visible { video.isHidden = false }
-      if picture.superview !== target {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        picture.removeFromSuperview()
-        picture.frame = visible ? target.bounds : video.frame
-        target.addSubview(picture, positioned: .above, relativeTo: nil)
-        picture.layoutSubtreeIfNeeded()
-        CATransaction.commit()
-      }
-      video.isHidden = !visible
+    if let playbackBar {
+      playbackBar.isHidden = !visible
     } else {
-      video.isHidden = false
       video.controlsStyle = visible ? .floating : .none
       if visible { video.showsFullScreenToggleButton = true }
     }
@@ -64,9 +70,10 @@ final class Viewer: NSObject, NSApplicationDelegate, NSWindowDelegate {
     visibility(true)
   }
   private func updateControls() {
-    guard let p = video.player else { return }
+    guard let p = player else { return }
     let playing = p.rate > 0 || (film?.continuingPlayback ?? false)
-    if !playing || playing != wasPlaying || dragging {
+    playbackBar?.refresh(playing: playing)
+    if !playing || playing != wasPlaying || dragging || playbackBar?.interacting == true {
       userActivity()
     } else if CACurrentMediaTime() - idleSince >= 2.0 {
       visibility(false)
@@ -83,6 +90,13 @@ final class Viewer: NSObject, NSApplicationDelegate, NSWindowDelegate {
       if e.type == .leftMouseUp { self.dragging = false }
       guard e.window == self.video.window || e.window == self.window else { return e }
       if e.type == .leftMouseDown || e.type == .leftMouseDragged { self.dragging = true }
+      if e.type == .leftMouseDown && e.clickCount == 2,
+        let bar = self.playbackBar, e.window === self.window,
+        !bar.frame.contains(self.container.convert(e.locationInWindow, from: nil))
+      {
+        self.switchFullScreen()
+        return nil
+      }
       let loc = NSEvent.mouseLocation
       if e.type != .mouseMoved || loc != self.lastMouse { self.userActivity() }
       self.lastMouse = loc
@@ -108,7 +122,7 @@ final class Viewer: NSObject, NSApplicationDelegate, NSWindowDelegate {
   static func main() {
     let app = NSApplication.shared
     let viewer = Viewer()
-    app.setActivationPolicy(trial ? .accessory : .regular)
+    app.setActivationPolicy(trial && !fullScreenCheck ? .accessory : .regular)
     app.delegate = viewer
     withExtendedLifetime(viewer) { app.run() }
   }
@@ -165,7 +179,7 @@ final class Viewer: NSObject, NSApplicationDelegate, NSWindowDelegate {
     window.title = "AV1 Player"
     window.minSize = NSSize(width: 540, height: 370)
     window.center()
-    if Self.trial {
+    if Self.trial && !Self.fullScreenCheck {
       if !CommandLine.arguments.contains("--regular-window") {
         window.setFrame(NSRect(x: 20, y: 90, width: 480, height: 280), display: true)
       }
@@ -203,7 +217,7 @@ final class Viewer: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return nil
       }
       if e.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
-        let p = self.video.player
+        let p = self.player
       {
         if e.keyCode == 49 {
           if !e.isARepeat {
@@ -230,7 +244,7 @@ final class Viewer: NSObject, NSApplicationDelegate, NSWindowDelegate {
           return nil
         }
         if e.keyCode == 3 {
-          if !e.isARepeat { self.window.toggleFullScreen(nil) }
+          if !e.isARepeat { self.switchFullScreen() }
           return nil
         }
       }
@@ -251,11 +265,7 @@ final class Viewer: NSObject, NSApplicationDelegate, NSWindowDelegate {
     cancelOpen()
     guard library == nil else { return }
     userActivity()
-    video.player?.pause()
-    film?.stop()
-    film = nil
-    video.player = nil
-    observer = nil
+    stopPlayback()
     current = nil
     window.representedURL = nil
     window.title = "AV1 Player"
@@ -282,7 +292,6 @@ final class Viewer: NSObject, NSApplicationDelegate, NSWindowDelegate {
     guard library != nil else { return }
     library?.removeFromSuperview()
     library = nil
-    video.isHidden = false
     window.styleMask.remove(.fullSizeContentView)
     window.minSize = NSSize(width: 540, height: 370)
     window.titleVisibility = .visible
@@ -372,18 +381,11 @@ final class Viewer: NSObject, NSApplicationDelegate, NSWindowDelegate {
       return false
     }
     userActivity()
-    video.player?.pause()
-    film?.stop()
-    film = nil
-    observer = nil
+    stopPlayback()
     let p: AVPlayer
     if useDecoder {
-      guard let overlay = video.contentOverlayView else {
-        warn("视频显示层不可用。")
-        return false
-      }
       do {
-        let m = try Movie(asset: a, track: t, view: overlay)
+        let m = try Movie(asset: a, track: t, view: container)
         m.failed = { [weak self] text in self?.warn(text) }
         film = m
         p = m.player
@@ -397,7 +399,18 @@ final class Viewer: NSObject, NSApplicationDelegate, NSWindowDelegate {
     presentPlayer()
     current = url
     p.isMuted = Self.trial
-    video.player = p
+    if let film {
+      // Never attach the audio-only composition to AVPlayerView. Its private
+      // full-screen controller can only transfer the audio placeholder.
+      film.surface.frame = container.bounds
+      film.surface.layoutSubtreeIfNeeded()
+      let bar = PlaybackBar(player: p, seconds: a.duration.seconds, in: container)
+      bar.toggleWindow = { [weak self] in self?.switchFullScreen() }
+      playbackBar = bar
+    } else {
+      video.isHidden = false
+      video.player = p
+    }
     window.title = url.deletingPathExtension().lastPathComponent
     window.representedURL = url
     updateGravity()
@@ -413,6 +426,9 @@ final class Viewer: NSObject, NSApplicationDelegate, NSWindowDelegate {
       let start = Date()
       var jumped = false
       var tick = 0
+      var enteredAt = 0
+      var hiddenAt = 0
+      var returnedAt = 0
       poll = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [self] _ in
         tick += 1
         let time = p.currentTime().seconds
@@ -425,9 +441,54 @@ final class Viewer: NSObject, NSApplicationDelegate, NSWindowDelegate {
         print(
           "tick", tick, time, p.rate, m.lastPTS, m.submitted, m.dropped, m.refills, m.jumps,
           m.surface.bounds, m.surface.screen.status.rawValue, m.surface.isHiddenOrHasHiddenAncestor,
-          metal_rows(), video.isHidden ? "hidden" : "visible", m.surface.window != nil)
+          metal_rows(), controlsHidden ? "hidden" : "visible", m.surface.window != nil)
         if tick == 2 || tick == 6 { print(m.info) }
         fflush(stdout)
+        if Self.fullScreenCheck {
+          guard let bar = playbackBar, m.surface.superview === container,
+            m.surface.window === window, !m.surface.isHiddenOrHasHiddenAncestor,
+            video.isHidden, video.player == nil, bar.superview === container
+          else {
+            print("Unstable presentation hierarchy")
+            exit(10)
+          }
+          let full = window.styleMask.contains(.fullScreen)
+          if tick > 55 {
+            print("Fullscreen check timed out")
+            exit(11)
+          }
+          if enteredAt == 0 && time > 1 {
+            enteredAt = tick
+            bar.pressFullScreen()
+          } else if enteredAt > 0 && full && tick >= enteredAt + 3 {
+            let fitted =
+              m.surface.bounds.size == container.bounds.size
+              && m.surface.screen.frame == m.surface.bounds
+            print(
+              "Fullscreen", full, "fitted", fitted, "bar hidden", bar.isHidden, "status",
+              m.surface.screen.status.rawValue)
+            if hiddenAt == 0 && fitted && bar.isHidden && time > 3
+              && m.surface.screen.status == .rendering
+            {
+              hiddenAt = tick
+              bar.seek(to: 26)
+            } else if hiddenAt > 0 && returnedAt == 0 && time >= 26.3 && m.lastPTS >= 26.3 {
+              guard fitted && m.surface.screen.status == .rendering else { exit(12) }
+              userActivity()
+              p.pause()
+              guard !bar.isHidden else { exit(13) }
+              returnedAt = tick
+            } else if returnedAt > 0 && tick == returnedAt + 9 {
+              bar.pressFullScreen()
+              p.play()
+            }
+          } else if returnedAt > 0 && !full && tick >= returnedAt + 11 && time > 27 {
+            print("PASS fullscreen, hide, seek, pause, show and restore", time, m.submitted)
+            p.pause()
+            exit(0)
+          }
+          return
+        }
         if CommandLine.arguments.contains("--full") {
           if #available(macOS 14.4, *), tick % 10 == 0 || time >= a.duration.seconds - 0.005 {
             m.surface.screen.sampleBufferRenderer.loadVideoPerformanceMetrics { metrics in
@@ -483,8 +544,7 @@ final class Viewer: NSObject, NSApplicationDelegate, NSWindowDelegate {
     controlTimer?.invalidate()
     if let t = mouseMonitor { NSEvent.removeMonitor(t) }
     if let t = keyMonitor { NSEvent.removeMonitor(t) }
-    video.player?.pause()
-    film?.stop()
+    stopPlayback()
   }
   @objc func choose() {
     guard window.attachedSheet == nil else { return }
