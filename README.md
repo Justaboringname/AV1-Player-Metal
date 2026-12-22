@@ -1,64 +1,69 @@
-<img src="Assets/Icon.png" width="100" alt="AV1 Player icon">
+<img src="Assets/Icon.png" width="112" alt="AV1 Player icon">
 
-# AV1 Player for Apple Silicon
+# AV1 Player
 
 [简体中文](README.zh-CN.md)
 
-A local macOS video player with an experimental AV1 decoder path for Macs such as the M1 Pro. Open the app to choose a video, or use **Open With** in Finder to play a specific file. Playback leaves the original file untouched. The UI is in Simplified Chinese.
+One app that downloads YouTube videos, keeps them in a library and plays them. Paste a link and the film is saved in the best quality available, up to 8K HDR. Slide through the library, pause on a film to preview it, press Return to play. Macs without an AV1 hardware decoder (M1 and M2 families) play 8K60 too, with the work split between dav1d and Metal. The interface is in Simplified Chinese.
 
-## Build and run
+## Build
 
-Use an Apple Silicon Mac, macOS 14 or later, and a recent Xcode Command Line Tools installation with Swift, Clang, Python 3 and the macOS SDK. Install Meson and Ninja if needed.
+You need Apple Silicon, macOS 26 or later, and Xcode 26 or its command line tools.
 
 ```sh
-brew install meson ninja
+brew install meson ninja yt-dlp ffmpeg
 zsh build.sh
 open ".build/AV1 Player.app"
 ```
 
-The first build downloads [dav1d 1.5.4](https://code.videolan.org/videolan/dav1d/-/tree/1.5.4), checks its SHA-256 digest, applies a patch in the build directory, and links the static decoder. The player compiles its Metal kernels at runtime. The local build is ad-hoc signed and stays under `.build/`. Copy the app to Applications if desired.
+meson and ninja are only used for building. yt-dlp and ffmpeg do the downloading; local videos play without them. The first build downloads [dav1d 1.5.4](https://code.videolan.org/videolan/dav1d/-/tree/1.5.4) and checks its SHA-256 digest. The app is ad-hoc signed. Without the full Xcode, the icon does not change with light and dark mode.
 
-## Choose a video
+## Use
 
-Click the large cover or press Return to play the most recent video. Opening another video promotes its cover and moves the previous one to the strip below. Downloading a file alone leaves the order unchanged. Choose **打开视频…** (⌘O) or drop a video onto the window to open another file. If a file moves, select it again with ⌘O.
+- **Download**: paste a link into the field at the top right, or drop it on the window. With a link selected in another app, use Services > 用 AV1 Player 下载. Unfinished downloads continue at the next launch. When the YouTube8K helper is installed, downloads use its yt-dlp and the Safari login it reads, and its Safari service hands videos to this app.
+- **Add videos you have**: click + and choose files or a folder. 移入 moves them into the library. 拷贝 keeps the originals and takes almost no extra space on the same APFS volume. MP4, MOV and M4V are supported.
+- **Delete**: files go to the Trash.
 
-The app keeps up to 12 file paths and display details in local preferences. It caches small JPEG covers locally, using an already-decoded frame during custom playback or AVFoundation on the native path. A film symbol appears until a preview is available. Right-click a cover or use **…** to reveal the file in Finder, remove its history entry, or clear the list. Removing an entry clears its cached preview and keeps the original file.
+Films live in `~/Library/Application Support/AV1 Player/Library`, one folder each.
 
-| Key | Action |
-| --- | --- |
-| ⌘1 | Stop and return to the chooser |
-| Esc | Cancel a pending file load |
-| ⌘R | Reveal the current file in Finder |
-| Space · ← · → | Play or pause · Back 5 seconds · Forward 5 seconds |
-| F | Toggle full screen |
-| ⇧F | Switch between fit and fill. Fill crops the edges. |
+| Key | Library | Player |
+| --- | --- | --- |
+| ← → | Previous, next film | Back, forward 10 seconds |
+| Space | Play | Play, pause |
+| Return | Play | |
+| ↑ ↓ | | Volume |
+| F, M, Z | | Full screen, mute, fill the screen |
+| Esc | | Leave full screen, or return to the library |
 
-Controls hide after two seconds of inactivity during playback. Move the pointer to show them again. During custom AV1 playback, double-clicking the picture, pressing F and clicking the full-screen button toggle the same window. The picture stays attached to the window while the controls hide and the audio clock keeps running.
+## How it decodes
 
-## How it works
+AVPlayer plays everything macOS can decode. Other AV1 takes this path:
 
-1. AVFoundation reads one local MP4, MOV or M4V. The app prefers AVPlayer for tracks macOS reports it can play. The custom path targets 8- or 10-bit 4:2:0 AV1, primarily MP4 with AAC audio.
-2. For AV1 that needs the custom path, AVAssetReader supplies compressed samples to dav1d. CPU workers handle entropy decoding, prediction, inverse transforms and reconstruction. Shared Metal buffers hold the decoded planes.
-3. The [dav1d patch](Scripts/patch.py) sends eligible superblock rows to [Metal](Sources/lf10.metal) for horizontal and vertical in-loop deblocking of luma and chroma. This happens before the frame can be reused for prediction. It requires 10-bit 4:2:0, 128-pixel superblocks, width divisible by 128 and no AV1 super-resolution. CPU workers can take rows when the GPU is busy and the playback queue is low.
-4. A separate Metal queue packs 10-bit samples into P010. The app sets BT.2020, HLG or PQ tags when signaled, then uses AVSampleBufferDisplayLayer on the audio player's timebase. It never re-encodes the file.
+1. AVFoundation extracts the compressed samples. dav1d does entropy decoding, intra prediction and inverse transforms on the CPU.
+2. While each row is parsed, the [dav1d patch](Patches/dav1d-1.5.4.patch) records its translational inter prediction. Once the references are ready, [Metal](Sources/Codec/predict.metal) writes the result straight into the picture, and dav1d adds the residual.
+3. [In-loop deblocking](Sources/Codec/deblock.metal) and [P010 packing](Sources/Codec/pack.metal) run on the GPU as well.
+4. An `AVSampleBufferRenderSynchronizer` is the only clock. Sound and picture both follow it.
 
-This path can use considerable CPU and memory. At 7680 × 4050, 30 buffered P010 frames alone take about 2.8 GB, plus decoder and display buffers. HDR appearance depends on the display. MKV, WebM, streaming and subtitles are outside the current scope.
+GPU prediction and deblocking apply to 10-bit 4:2:0. Deblocking also needs 128-pixel superblocks and a width divisible by 128. The CPU handles the rest with bit-identical results. 8-bit and 10-bit 4:2:0 are supported; 4:4:4 and 12-bit are not.
 
-## Check the output
+One 7680 × 4050, 59.94 fps HLG film, 206 seconds, on an M1 Pro with 16 GB:
 
-Supply your own qualifying 10-bit AV1 MP4. No sample media is distributed.
+| | Version 1.3 | Version 2.0 |
+| --- | --- | --- |
+| CPU | about 6.3 cores | about 3.5 cores |
+| Memory | about 6.5 GB | about 2.9 GB |
+| Frames dropped by the system renderer | 46 in the first 82 s | 0 in the whole film |
+
+8K at double speed is more than the decoder can do. The picture then jumps ahead to a later keyframe while the sound continues.
+
+## Test
 
 ```sh
-zsh verify.sh "/path/to/video.mp4"
-".build/AV1 Player.app/Contents/MacOS/AV1Player" --playback-check --file "/path/to/video.mp4" --full --regular-window
+zsh test.sh "/path/to/8k.mp4"
 ```
 
-For a full-screen regression test, replace `--full --regular-window` in the second command with `--check-fullscreen`. Use an interactive desktop and a clip longer than 32 seconds on the custom AV1 path. The test exercises the control bar button, auto-hide, a seek to 26 seconds, pause and exit from full screen. It checks the rendering state and view hierarchy. Measure dropped frames separately.
-
-The first command compares timestamps and SHA-256 digests of active P010 samples for up to 360 frames across CPU, Metal and mixed deblocking. It fails if the two Metal modes process no GPU rows. The second runs a muted windowed playback test. For the custom path, omit `--full` to test pause, resume and a seek to 41 seconds on a clip longer than 46 seconds. The system AVPlayer path runs a short smoke test only.
-
-On an M1 Pro, one 209.746-second 7680 × 4050, 59.94 fps HLG clip in a 960 × 506 point window produced 12,569 submitted frames, zero application skips and zero buffer refills. The system renderer reported 10 dropped frames (0.08%). This full run used the 1.2 playback engine. Version 1.3 adds the chooser and was checked with the 360-frame comparison and the short playback test. Results vary by clip, load and display mode.
+The script compares every sample of CPU, GPU and mixed decoding, then checks pausing, seeking, speed changes and replaying. Tests are muted and show no window.
 
 ## License
 
-[BSD 2-Clause](LICENSE). See the [dav1d license](Licenses/dav1d.txt) and attribution in the [Metal filter](Sources/lf10.metal). The build packages these notices in the app.
+[BSD 2-Clause](LICENSE). See the [dav1d license](Licenses/dav1d.txt) and the attribution in the [Metal filter](Sources/Codec/deblock.metal). The build packages these notices in the app. Only download videos you have the right to keep.

@@ -25,9 +25,10 @@
  * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-
 #include <metal_stdlib>
 using namespace metal;
+#include "DeblockArgs.h"
+
 inline int iabs(int a){return max(a,-a);}
 inline int iclip_pixel(int a){return clamp(a,0,1023);}
 inline void edge(device ushort *dst,int strideb,int wd,int E,int I,int H){
@@ -145,47 +146,55 @@ inline void edge(device ushort *dst,int strideb,int wd,int E,int I,int H){
 #undef iclip_diff
         }
 }
-kernel void lf10(device ushort *pixels [[buffer(0)]],
-                 device const uint *masks [[buffer(1)]],
-                 device const uchar4 *levels [[buffer(2)]],
-                 constant uchar *lut [[buffer(3)]],
-                 constant uint *arg [[buffer(4)]],
-                 uint2 xy [[thread_position_in_grid]]) {
-    // U and V share the 4:2:0 transform mask, with distinct loop-filter levels.
-    if(xy.y>=arg[6]){
-        bool row=arg[5]!=0;
-        uint halfW=arg[7],plane=xy.x>=halfW?1:0;
-        uint x=(xy.x-plane*halfW)>>2,y=xy.y-arg[6];
-        if((row?(arg[2]*16+y):x)==0)return;
-        uint mi=(x>>4)*arg[0]+192u+(row?32u+y:(x&15u))*2u;
-        uint k=row?(x&15):y;
-        uint bit=1u<<((k&7)+((k>>3)*16));
-        uint m0=masks[mi],m1=masks[mi+1];
-        if(!((m0|m1)&bit))return;
-        uint index=arg[8]+arg[1]*(y+arg[4])+x;
-        uint L=levels[index][plane+2];
-        if(!L)L=levels[index-(row?arg[1]:1u)][plane+2];
-        if(!L||L>63)return;
-        uint lane=xy.x&3;
-        uint py=arg[2]*64+4*y+(row?0:lane);
-        uint px=4*x+(row?lane:0);
-        edge(pixels+arg[10+plane]+py*arg[9]+px,row?int(arg[9]):1,(m1&bit)?6:4,int(lut[L])<<2,int(lut[64+L])<<2,int(L>>4)<<2);
-        return;
+kernel void deblock10(device ushort *pixels [[buffer(0)]],
+                      device const uint *masks [[buffer(1)]],
+                      device const uchar4 *levels [[buffer(2)]],
+                      constant uchar *limits [[buffer(3)]], // Av1FilterLUT: e[64], then i[64]
+                      constant DeblockArgs &a [[buffer(4)]],
+                      uint2 xy [[thread_position_in_grid]]) {
+    const bool across = a.horizontalEdges != 0;
+    const uint lane = xy.x & 3;
+    device ushort *edgeStart;
+    uint level, width, stride;
+
+    if (xy.y < a.blockRows) {
+        const uint x = xy.x >> 2, y = xy.y;
+        // The picture border is never filtered.
+        if ((across ? y + a.superblockRow * 32 : x) == 0) return;
+        // filter_y[direction][32 positions][3 sizes], each size a 32-bit row mask.
+        const uint m = (x >> 5) * a.maskWords + (across ? 32 + y : x & 31) * 3;
+        const uint bit = 1u << (across ? (x & 31) : y);
+        if (!((masks[m] | masks[m + 1] | masks[m + 2]) & bit)) return;
+        width = (masks[m + 2] & bit) ? 16 : (masks[m + 1] & bit) ? 8 : 4;
+
+        const uint index = a.levelStride * (y + a.rowsAbove) + x;
+        level = levels[index][a.horizontalEdges];
+        if (!level) level = levels[index - (across ? a.levelStride : 1u)][a.horizontalEdges];
+        stride = across ? a.lumaStride : 1;
+        edgeStart = pixels + (a.superblockRow * 128 + 4 * y + (across ? 0 : lane)) * a.lumaStride
+                    + 4 * x + (across ? lane : 0);
+    } else {
+        // U sits in the left half of the grid and V in the right half. They share the transform
+        // mask but have their own levels.
+        const uint plane = xy.x >= a.halfWidth ? 1 : 0;
+        const uint x = (xy.x - plane * a.halfWidth) >> 2, y = xy.y - a.blockRows;
+        if ((across ? a.superblockRow * 16 + y : x) == 0) return;
+        // filter_uv follows filter_y (192 words): [direction][32 positions][2 sizes][2 halves].
+        const uint m = (x >> 4) * a.maskWords + 192 + (across ? 32 + y : x & 15) * 2;
+        const uint k = across ? (x & 15) : y;
+        const uint bit = 1u << ((k & 7) + (k >> 3) * 16);
+        if (!((masks[m] | masks[m + 1]) & bit)) return;
+        width = (masks[m + 1] & bit) ? 6 : 4;
+
+        const uint index = a.chromaLevels + a.levelStride * (y + a.rowsAbove) + x;
+        level = levels[index][plane + 2];
+        if (!level) level = levels[index - (across ? a.levelStride : 1u)][plane + 2];
+        stride = across ? a.chromaStride : 1;
+        edgeStart = pixels + a.planeOffset[plane]
+                    + (a.superblockRow * 64 + 4 * y + (across ? 0 : lane)) * a.chromaStride
+                    + 4 * x + (across ? lane : 0);
     }
-    uint x=xy.x>>2, y=xy.y;
-    bool row=arg[5]!=0;
-    if((row ? (y+arg[2]*32) : x)==0)return;
-    uint mi=(x>>5)*arg[0]+(row?32+y:x&31)*3;
-    uint bit=1u<<(row?(x&31):y);
-    uint m0=masks[mi],m1=masks[mi+1],m2=masks[mi+2];
-    if(!((m0|m1|m2)&bit))return;
-    int wd=(m2&bit)?16:(m1&bit)?8:4;
-    uint index=arg[1]*(y+arg[4])+x;
-    uint L=levels[index][arg[5]];
-    if(!L)L=levels[index-(row?arg[1]:1u)][arg[5]];
-    if(!L||L>63)return;
-    uint lane=xy.x&3;
-    uint py=arg[2]*128+4*y+(row?0:lane);
-    uint px=4*x+(row?lane:0);
-    edge(pixels+py*arg[3]+px,row?int(arg[3]):1,wd,int(lut[L])<<2,int(lut[64+L])<<2,int(L>>4)<<2);
+    if (!level || level > 63) return;
+    edge(edgeStart, int(stride), int(width), int(limits[level]) << 2, int(limits[64 + level]) << 2,
+         int(level >> 4) << 2);
 }

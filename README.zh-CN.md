@@ -1,65 +1,70 @@
-<img src="Assets/Icon.png" width="100" alt="AV1 Player 图标">
+<img src="Assets/Icon.png" width="112" alt="AV1 Player 图标">
 
 # AV1 Player
 
 [English](README.md)
 
-为 Apple Silicon Mac 开发的本地播放器，带有针对 M1 Pro 等机型的实验性 AV1 解码路径。双击应用先选片，在访达里对视频使用“打开方式”则直接播放。播放器只读原片，不转码，也不另存一份视频。
+一个 App 管完 YouTube 视频的下载、片库和播放。粘贴链接，视频会以最高画质（最高 8K HDR）直接存进片库；左右滑动选片，停一下就开始预览，回车播放。没有 AV1 硬件解码器的 Mac（M1、M2 系列）也能播 8K60：解码由 dav1d 和 Metal 分工完成。
 
-## 构建与运行
+## 构建
 
-需要 Apple Silicon Mac、macOS 14 或更新版本，以及包含 Swift、Clang、Python 3 和 macOS SDK 的新版 Xcode 命令行工具。已有 Meson 和 Ninja 时可跳过第一条命令。
+需要 Apple Silicon、macOS 26 或更新版本、Xcode 26 或对应的命令行工具。
 
 ```sh
-brew install meson ninja
+brew install meson ninja yt-dlp ffmpeg
 zsh build.sh
 open ".build/AV1 Player.app"
 ```
 
-首次构建会下载 [dav1d 1.5.4](https://code.videolan.org/videolan/dav1d/-/tree/1.5.4)，校验 SHA-256，在构建目录内打补丁并静态链接。Metal 着色器在运行时编译。生成的应用使用本地临时签名，位于 `.build/`，可移到“应用程序”。
+meson 和 ninja 只在构建时使用。yt-dlp 和 ffmpeg 负责下载，没有它们仍可播放本地视频。首次构建会下载 [dav1d 1.5.4](https://code.videolan.org/videolan/dav1d/-/tree/1.5.4) 并校验 SHA-256。应用使用本地临时签名。没装完整的 Xcode 时，图标不会跟着浅色、深色模式变化。
 
-## 选片与播放
+## 使用
 
-打开应用后，点击大封面或按回车播放最近打开的视频。打开其他视频后，该视频会排在首位，原来的大封面会移到下方。单独下载文件不会改变顺序。其余影片在下方横向排列，滚动即可浏览。也可以把视频拖进窗口，或点“打开视频…”选择文件。若视频换过位置，按 ⌘O 重新选择即可。
+- **下载**：把链接粘贴到右上角，或直接拖进窗口。选中链接后，也可以用右键菜单“服务”里的“用 AV1 Player 下载”。退出后再打开会接着下。
+  装有 YouTube8K 助手时，下载会使用它的 yt-dlp 和它读取的 Safari 登录状态；它的 Safari 服务也会把视频交给这个 App。
+- **加入已有的视频**：点“+”，选文件或文件夹。“移入”会把文件搬进片库，“拷贝”保留原文件，在同一块 APFS 磁盘上几乎不占额外空间。支持 MP4、MOV 和 M4V。
+- **删除**：文件会进废纸篓。
 
-播放器在本机偏好设置里保留最近 12 个文件的路径和显示信息，在应用缓存中保存缩小的 JPEG 封面。自定义解码路径从播放中的画面取帧，系统播放路径通过 AVFoundation 取帧。未取得封面时显示影片图标。右键点封面或打开“…”菜单，可以在访达中显示文件、移除单条记录或清除所有记录。移除记录会清理相应封面，原片保留。
+视频存放在 `~/Library/Application Support/AV1 Player/Library`，每部一个文件夹。
 
-| 快捷键 | 功能 |
-| --- | --- |
-| ⌘O | 选择本地视频 |
-| ⌘1 | 停止并返回选片页 |
-| Esc | 取消正在等待的文件读取 |
-| ⌘R | 在访达中显示当前视频 |
-| 空格、←、→ | 播放或暂停、后退 5 秒、前进 5 秒 |
-| F | 进入或退出全屏 |
-| ⇧F | 切换适应窗口与填满窗口。填满时会裁掉部分画面。 |
-
-播放中静置两秒会隐藏控制栏，移动鼠标即可恢复。自定义 AV1 解码时，点击控制栏全屏键、双击画面或按 F 都会切换同一个窗口。视频层始终保留在窗口中，音频时钟与控制栏独立。
+| 按键 | 片库 | 播放 |
+| --- | --- | --- |
+| ← → | 换片 | 后退、前进 10 秒 |
+| 空格 | 播放 | 播放、暂停 |
+| 回车 | 播放 | |
+| ↑ ↓ | | 音量 |
+| F、M、Z | | 全屏、静音、填满画面 |
+| Esc | | 退出全屏或返回片库 |
 
 ## 解码流程
 
-1. AVFoundation 读取本地 MP4、MOV 或 M4V。系统能解码和播放时优先使用 AVPlayer。自定义路径支持 8 位或 10 位 4:2:0 AV1，主要测试对象为带 AAC 音轨的 MP4。
-2. 需要自定义解码时，AVAssetReader 把压缩数据交给 dav1d。CPU 负责熵解码、预测、逆变换和像素重建。CPU 和 GPU 通过 Metal 缓冲区共享图像。
-3. [dav1d 补丁](Scripts/patch.py)把符合条件的超级块行交给 [Metal 内核](Sources/lf10.metal)，在画面成为参考帧之前，对亮度和色度做水平与垂直环路去块滤波。条件包括 10 位 4:2:0、128 像素超级块、宽度能被 128 整除，且未启用 AV1 超分辨率。播放队列偏短且 GPU 正忙时，CPU 会分担部分行。
-4. 另一条 Metal 队列将 10 位像素打包为 P010，按片源标记 BT.2020、HLG 或 PQ。AVSampleBufferDisplayLayer 跟随音频播放器的时钟显示画面。
+系统能解码的视频交给 AVPlayer。其余的 AV1 走下面的路径：
 
-8K 播放仍会占用较多 CPU 和内存。以 7680 × 4050 为例，30 帧 P010 缓冲约占 2.8 GB 内存，另有解码器和显示缓冲。HDR 效果受屏幕影响。当前版本不处理 MKV、WebM、网络串流或外挂字幕。
+1. AVFoundation 拆出压缩数据。dav1d 用 CPU 做熵解码、帧内预测和逆变换。
+2. 解析每一行时，[dav1d 补丁](Patches/dav1d-1.5.4.patch)记录平移类的帧间预测。参考帧一就绪，[Metal](Sources/Codec/predict.metal) 就把结果直接写进画面，dav1d 再叠加残差。
+3. [环路去块滤波](Sources/Codec/deblock.metal)和 [P010 打包](Sources/Codec/pack.metal)也在 GPU 上完成。
+4. `AVSampleBufferRenderSynchronizer` 是唯一的时钟，声音和画面都跟着它。
 
-## 复现验证
+GPU 预测和去块用于 10 位 4:2:0；去块另外要求 128 像素超级块、宽度能被 128 整除。其他情况由 CPU 完成，结果逐位相同。支持 8 位和 10 位 4:2:0，不支持 4:4:4 和 12 位。
 
-自备一条符合上面条件的 10 位 AV1 MP4。仓库不含测试视频。
+16 GB 的 M1 Pro 播放一条 7680 × 4050、59.94 fps、HLG 的片子，全长 206 秒：
+
+| | 1.3 版 | 2.0 版 |
+| --- | --- | --- |
+| CPU | 约 6.3 核 | 约 3.5 核 |
+| 内存 | 约 6.5 GB | 约 2.9 GB |
+| 系统渲染器丢帧 | 前 82 秒 46 帧 | 全片 0 帧 |
+
+8K 用 2 倍速时解码跟不上，画面会跳到后面的关键帧，声音不中断。
+
+## 测试
 
 ```sh
-zsh verify.sh "/path/to/video.mp4"
-".build/AV1 Player.app/Contents/MacOS/AV1Player" --playback-check --file "/path/to/video.mp4" --full --regular-window
+zsh test.sh "/path/to/8k.mp4"
 ```
 
-在自定义 AV1 路径下，用 `--check-fullscreen` 替换第二条命令的 `--full --regular-window`，可在图形桌面上测试全屏按钮、控制栏显隐、跳转至第 26 秒、暂停和返回普通窗口。请选择长于 32 秒的文件。该测试检查视频层的位置与渲染状态，流畅度需另外测量。
-
-第一条命令最多比较 360 帧，逐帧检查纯 CPU、Metal 去块和混合去块三种路径的时间戳与 P010 有效像素的 SHA-256 摘要。任一 GPU 路径没有实际处理视频行时，校验会报错。第二条命令静音测试普通窗口播放。自定义解码路径下，去掉 `--full` 可用长于 46 秒的片源测试暂停、恢复和跳转至第 41 秒。系统 AVPlayer 路径只做短时检查。
-
-在一台 M1 Pro 上，1.2 版播放引擎用 960 × 506 点的普通窗口播放了完整的 209.746 秒样片。片源为 7680 × 4050、59.94 fps、HLG。播放器提交 12,569 帧，主动跳帧 0 次，重新缓冲 0 次，系统渲染器报告丢帧 10 帧（约 0.08%）。新增选片页的 1.3 版通过了 360 帧对照和短时播放测试。其他片源、全屏或不同负载下的结果可能不同。
+脚本逐帧比较 CPU、GPU 和混合解码的像素，再检查暂停、跳转、倍速和播完重播。测试静音，也不会显示窗口。
 
 ## 许可
 
-项目使用 [BSD 2-Clause](LICENSE)。另见 [dav1d 许可](Licenses/dav1d.txt)与 [Metal 滤镜](Sources/lf10.metal)文件头的版权声明。构建时会一并放入应用包。
+[BSD 2-Clause](LICENSE)。另见 [dav1d 许可](Licenses/dav1d.txt)与 [Metal 滤镜](Sources/Codec/deblock.metal)文件头的版权声明，构建时会一并放入应用包。请只下载你有权保存的视频。

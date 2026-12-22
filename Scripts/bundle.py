@@ -3,10 +3,11 @@ from pathlib import Path
 import plistlib
 import shutil
 import subprocess
+import sys
 import tempfile
 
 root = Path(__file__).resolve().parents[1]
-build = root / ".build"
+build = Path(sys.argv[1]) if len(sys.argv) > 1 else root / ".build"
 target = build / "AV1 Player.app"
 bundle_id = "local.av1play.player"
 info = dict(
@@ -15,12 +16,18 @@ info = dict(
     CFBundleName="AV1 Player",
     CFBundleExecutable="AV1Player",
     CFBundlePackageType="APPL",
-    CFBundleVersion="7",
-    CFBundleShortVersionString="1.3.3",
+    CFBundleVersion="9",
+    CFBundleShortVersionString="2.0",
     NSHighResolutionCapable=True,
-    LSMinimumSystemVersion="14.0",
-    CFBundleIconFile="Glass.icns",
-    NSDocumentsFolderUsageDescription="打开你从文件选择器或最近记录中选择的视频。",
+    LSMinimumSystemVersion="26.0",
+    CFBundleIconFile="Icon.icns",
+    NSServices=[dict(
+        NSMenuItem=dict(default="用 AV1 Player 下载"),
+        NSMessage="downloadFromService",
+        NSPortName="AV1Player",
+        NSSendTypes=["public.url", "public.utf8-plain-text"],
+        NSRequiredContext=dict(NSTextContent="URL"),
+    )],
     CFBundleDocumentTypes=[dict(
         CFBundleTypeName="Video",
         CFBundleTypeRole="Viewer",
@@ -28,6 +35,9 @@ info = dict(
         LSItemContentTypes=["public.mpeg-4", "com.apple.quicktime-movie", "com.apple.m4v-video"],
     )],
 )
+layered_icon = build / "Assets.car"
+if layered_icon.exists():
+    info["CFBundleIconName"] = "AppIcon"
 with tempfile.TemporaryDirectory(dir=build) as tmp:
     app = Path(tmp) / target.name
     contents = app / "Contents"
@@ -38,10 +48,12 @@ with tempfile.TemporaryDirectory(dir=build) as tmp:
     (contents / "Info.plist").write_bytes(plistlib.dumps(info))
     shutil.copyfile(build / "AV1Player", exe)
     exe.chmod(0o755)
-    shutil.copyfile(build / "Glass.icns", resources / "Glass.icns")
+    shutil.copyfile(build / "Icon.icns", resources / "Icon.icns")
+    if layered_icon.exists():
+        shutil.copyfile(layered_icon, resources / "Assets.car")
     shutil.copyfile(root / "Licenses/dav1d.txt", resources / "dav1d-license.txt")
     shutil.copyfile(root / "LICENSE", resources / "LICENSE.txt")
-    notice = (root / "Sources/lf10.metal").read_text().split("*/", 1)[0] + "*/\n"
+    notice = (root / "Sources/Codec/deblock.metal").read_text().split("*/", 1)[0] + "*/\n"
     (resources / "Metal-license.txt").write_text(notice)
     subprocess.run(["codesign", "--force", "--sign", "-", app], check=True)
     subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
@@ -56,4 +68,4 @@ with tempfile.TemporaryDirectory(dir=build) as tmp:
         if old.exists():
             old.rename(target)
         raise
-print("Built .build/AV1 Player.app")
+print(f"Built {target}")
