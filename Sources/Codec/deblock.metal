@@ -30,10 +30,14 @@ using namespace metal;
 #include "DeblockArgs.h"
 
 inline int iabs(int a){return max(a,-a);}
-inline int iclip_pixel(int a){return clamp(a,0,1023);}
-inline void edge(device ushort *dst,int strideb,int wd,int E,int I,int H){
-    constexpr int bitdepth_min_8=2;
-    constexpr int F=4;
+template<typename Sample>
+inline void edge(device Sample *dst,int strideb,int wd,int E,int I,int H){
+    constexpr int bitdepth_min_8 = sizeof(Sample) == 1 ? 0 : 2; // 8-bit or 10-bit video
+    constexpr int F = 1 << bitdepth_min_8;
+    E <<= bitdepth_min_8;
+    I <<= bitdepth_min_8;
+    H <<= bitdepth_min_8;
+#define iclip_pixel(v) clamp(int(v), 0, (256 << bitdepth_min_8) - 1)
         int p6, p5, p4, p3, p2;
         int p1 = dst[strideb * -2], p0 = dst[strideb * -1];
         int q0 = dst[strideb * +0], q1 = dst[strideb * +1];
@@ -144,57 +148,25 @@ inline void edge(device ushort *dst,int strideb,int wd,int E,int I,int H){
                 dst[strideb * +1] = iclip_pixel(q1 - f);
             }
 #undef iclip_diff
+#undef iclip_pixel
         }
 }
-kernel void deblock10(device ushort *pixels [[buffer(0)]],
-                      device const uint *masks [[buffer(1)]],
-                      device const uchar4 *levels [[buffer(2)]],
-                      constant uchar *limits [[buffer(3)]], // Av1FilterLUT: e[64], then i[64]
-                      constant DeblockArgs &a [[buffer(4)]],
-                      uint2 xy [[thread_position_in_grid]]) {
-    const bool across = a.horizontalEdges != 0;
-    const uint lane = xy.x & 3;
-    device ushort *edgeStart;
-    uint level, width, stride;
-
-    if (xy.y < a.blockRows) {
-        const uint x = xy.x >> 2, y = xy.y;
-        // The picture border is never filtered.
-        if ((across ? y + a.superblockRow * 32 : x) == 0) return;
-        // filter_y[direction][32 positions][3 sizes], each size a 32-bit row mask.
-        const uint m = (x >> 5) * a.maskWords + (across ? 32 + y : x & 31) * 3;
-        const uint bit = 1u << (across ? (x & 31) : y);
-        if (!((masks[m] | masks[m + 1] | masks[m + 2]) & bit)) return;
-        width = (masks[m + 2] & bit) ? 16 : (masks[m + 1] & bit) ? 8 : 4;
-
-        const uint index = a.levelStride * (y + a.rowsAbove) + x;
-        level = levels[index][a.horizontalEdges];
-        if (!level) level = levels[index - (across ? a.levelStride : 1u)][a.horizontalEdges];
-        stride = across ? a.lumaStride : 1;
-        edgeStart = pixels + (a.superblockRow * 128 + 4 * y + (across ? 0 : lane)) * a.lumaStride
-                    + 4 * x + (across ? lane : 0);
-    } else {
-        // U sits in the left half of the grid and V in the right half. They share the transform
-        // mask but have their own levels.
-        const uint plane = xy.x >= a.halfWidth ? 1 : 0;
-        const uint x = (xy.x - plane * a.halfWidth) >> 2, y = xy.y - a.blockRows;
-        if ((across ? a.superblockRow * 16 + y : x) == 0) return;
-        // filter_uv follows filter_y (192 words): [direction][32 positions][2 sizes][2 halves].
-        const uint m = (x >> 4) * a.maskWords + 192 + (across ? 32 + y : x & 15) * 2;
-        const uint k = across ? (x & 15) : y;
-        const uint bit = 1u << ((k & 7) + (k >> 3) * 16);
-        if (!((masks[m] | masks[m + 1]) & bit)) return;
-        width = (masks[m + 1] & bit) ? 6 : 4;
-
-        const uint index = a.chromaLevels + a.levelStride * (y + a.rowsAbove) + x;
-        level = levels[index][plane + 2];
-        if (!level) level = levels[index - (across ? a.levelStride : 1u)][plane + 2];
-        stride = across ? a.chromaStride : 1;
-        edgeStart = pixels + a.planeOffset[plane]
-                    + (a.superblockRow * 64 + 4 * y + (across ? 0 : lane)) * a.chromaStride
-                    + 4 * x + (across ? lane : 0);
-    }
-    if (!level || level > 63) return;
-    edge(edgeStart, int(stride), int(width), int(limits[level]) << 2, int(limits[64 + level]) << 2,
-         int(level >> 4) << 2);
+// One thread per line of samples across an edge. Edges of one direction never touch the same samples.
+template <typename Sample>
+kernel void deblock(device Sample *pixels [[buffer(0)]],
+                    device const uint *edges [[buffer(1)]],
+                    constant uchar *limits [[buffer(2)]], // Av1FilterLUT: e[64], then i[64]
+                    constant DeblockArgs &a [[buffer(3)]],
+                    uint id [[thread_position_in_grid]]) {
+    const uint e = edges[id >> 2], lane = id & 3;
+    const uint x = (e & 0xfff) * 4, y = (e >> 12 & 31) * 4;
+    const uint level = e >> 17 & 63, plane = e >> 23 & 3, size = e >> 25;
+    const uint stride = plane ? a.chromaStride : a.lumaStride;
+    device Sample *start = pixels + (plane ? a.planeOffset[plane - 1] : 0) +
+                           ((plane ? a.firstRow / 2 : a.firstRow) + y + (a.across ? 0 : lane)) * stride +
+                           x + (a.across ? lane : 0);
+    edge(start, a.across ? int(stride) : 1, plane ? 4 + 2 * int(size) : 4 << size,
+         limits[level], limits[64 + level], level >> 4);
 }
+template [[host_name("deblock_8")]] kernel decltype(deblock<uchar>) deblock<uchar>;
+template [[host_name("deblock_10")]] kernel decltype(deblock<ushort>) deblock<ushort>;

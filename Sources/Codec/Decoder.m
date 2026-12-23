@@ -18,7 +18,8 @@ struct AV1Decoder {
     Dav1dData input;
     Dav1dPicture picture;
     CVPixelBufferPoolRef pool;
-    int width, height, format;
+    int width, height, format; // of the pool
+    bool half;
     NSDictionary *container;
 };
 
@@ -76,6 +77,9 @@ void av1_set_container_attachments(AV1Decoder *d, CFDictionaryRef attachments) {
 }
 
 void av1_set_skip_unreferenced(AV1Decoder *d, bool skip) { av1_set_reference_only(d->context, skip); }
+
+void av1_set_unhurried(AV1Decoder *d, bool unhurried) { d->metal.unhurried = unhurried; }
+void av1_set_half_size(AV1Decoder *d, bool half) { d->half = half; }
 
 int av1_metal_rows(const AV1Decoder *d) { return d->metal.rowsFiltered; }
 long long av1_metal_predictions(const AV1Decoder *d) { return d->metal.blocksPredicted; }
@@ -164,11 +168,71 @@ static void convert_rows(const Dav1dPicture *p, CVPixelBufferRef target, int par
     }
 }
 
+// Half the width and height: see pack_half in pack.metal for the weights.
+#define HALVE(NAME, SAMPLE, WIDE, SHIFT)                                                            \
+    static void NAME##_luma(const SAMPLE *a, const SAMPLE *b, SAMPLE *restrict out, int w) {       \
+        for (int x = 0; x < w; x++)                                                                \
+            out[x] = (SAMPLE)(((a[2 * x] + a[2 * x + 1] + b[2 * x] + b[2 * x + 1] + 2) >> 2) << SHIFT); \
+    }                                                                                              \
+    static SAMPLE NAME##_sum(const SAMPLE *const rows[3], const int wy[3], int l, int m, int r) {  \
+        WIDE sum = 32;                                                                             \
+        for (int i = 0; i < 3; i++) sum += wy[i] * (rows[i][l] + 4 * rows[i][m] + 3 * rows[i][r]);  \
+        return (SAMPLE)((sum >> 6) << SHIFT);                                                      \
+    }                                                                                              \
+    static void NAME##_chroma(const SAMPLE *const u[3], const SAMPLE *const v[3], const int wy[3], \
+                              SAMPLE *restrict out, int w, int last) {                             \
+        const int inner = (last + 1) / 2; /* beyond it the right neighbor is missing */            \
+        for (int x = 0; x < w; x++) {                                                              \
+            if (x == 1)                                                                            \
+                for (; x < inner; x++) {                                                           \
+                    out[2 * x] = NAME##_sum(u, wy, 2 * x - 1, 2 * x, 2 * x + 1);                   \
+                    out[2 * x + 1] = NAME##_sum(v, wy, 2 * x - 1, 2 * x, 2 * x + 1);               \
+                }                                                                                  \
+            if (x == w) break;                                                                     \
+            const int l = x ? 2 * x - 1 : 0, m = MIN(2 * x, last), r = MIN(2 * x + 1, last);       \
+            out[2 * x] = NAME##_sum(u, wy, l, m, r);                                               \
+            out[2 * x + 1] = NAME##_sum(v, wy, l, m, r);                                           \
+        }                                                                                          \
+    }
+HALVE(halve8, uint8_t, int, 0)
+HALVE(halve10, uint16_t, int, 6)
+
+static void halve_rows(const Dav1dPicture *p, CVPixelBufferRef target, int part, int parts) {
+    const bool deep = p->p.bpc > 8;
+    const int lastRow = (p->p.h + 1) / 2 - 1, last = (p->p.w + 1) / 2 - 1;
+    static const int between[3] = {0, 4, 4}, first[3] = {1, 4, 3};
+    const int *wy = p->seq_hdr->chr == DAV1D_CHR_COLOCATED ? first : between;
+    for (int plane = 0; plane < 2; plane++) {
+        const int h = (int)CVPixelBufferGetHeightOfPlane(target, plane);
+        const int w = (int)CVPixelBufferGetWidthOfPlane(target, plane);
+        uint8_t *base = CVPixelBufferGetBaseAddressOfPlane(target, plane);
+        const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(target, plane);
+        for (int y = h * part / parts; y < h * (part + 1) / parts; y++) {
+            void *out = base + stride * y;
+            if (!plane) {
+                const uint8_t *a = (uint8_t *)p->data[0] + p->stride[0] * 2 * y, *b = a + p->stride[0];
+                if (deep) halve10_luma((const void *)a, (const void *)b, out, w);
+                else halve8_luma(a, b, out, w);
+                continue;
+            }
+            const void *u[3], *v[3];
+            const int rows[3] = {MAX(2 * y - 1, 0), MIN(2 * y, lastRow), MIN(2 * y + 1, lastRow)};
+            for (int i = 0; i < 3; i++) {
+                u[i] = (uint8_t *)p->data[1] + p->stride[1] * rows[i];
+                v[i] = (uint8_t *)p->data[2] + p->stride[1] * rows[i];
+            }
+            if (deep) halve10_chroma((const void *)u, (const void *)v, wy, out, w, last);
+            else halve8_chroma((const void *)u, (const void *)v, wy, out, w, last);
+        }
+    }
+}
+
 static bool convert_on_cpu(const Dav1dPicture *p, CVPixelBufferRef target) {
     if (CVPixelBufferLockBaseAddress(target, 0)) return false;
     const int parts = (int64_t)p->p.w * p->p.h > 4000000 ? 4 : 1;
+    const bool half = CVPixelBufferGetWidth(target) < (size_t)p->p.w;
     dispatch_apply(parts, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
-                   ^(size_t i) { convert_rows(p, target, (int)i, parts); });
+                   ^(size_t i) { (half ? halve_rows : convert_rows)(p, target, (int)i, parts); });
     CVPixelBufferUnlockBaseAddress(target, 0);
     return true;
 }
@@ -252,13 +316,16 @@ static bool prepare_pool(AV1Decoder *d) {
                                               : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
                                       : (full ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
                                               : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
-    if (d->pool && d->width == p->p.w && d->height == p->p.h && d->format == format) return true;
+    const bool half = d->half && p->p.w % 2 == 0 && p->p.h % 2 == 0 &&
+                      !d->container[(__bridge id)kCVImageBufferCleanApertureKey];
+    const int width = p->p.w >> half, height = p->p.h >> half;
+    if (d->pool && d->width == width && d->height == height && d->format == format) return true;
     drop_pool(d);
     // Never age buffers out: the backend caches one texture pair per surface.
     NSDictionary *poolAttributes = @{(__bridge id)kCVPixelBufferPoolMaximumBufferAgeKey : @0};
     NSDictionary *attributes = @{
-        (__bridge id)kCVPixelBufferWidthKey : @(p->p.w),
-        (__bridge id)kCVPixelBufferHeightKey : @(p->p.h),
+        (__bridge id)kCVPixelBufferWidthKey : @(width),
+        (__bridge id)kCVPixelBufferHeightKey : @(height),
         (__bridge id)kCVPixelBufferPixelFormatTypeKey : @(format),
         (__bridge id)kCVPixelBufferIOSurfacePropertiesKey : @{},
         (__bridge id)kCVPixelBufferMetalCompatibilityKey : @YES,
@@ -266,8 +333,8 @@ static bool prepare_pool(AV1Decoder *d) {
     if (CVPixelBufferPoolCreate(NULL, (__bridge CFDictionaryRef)poolAttributes,
                                 (__bridge CFDictionaryRef)attributes, &d->pool))
         return false;
-    d->width = p->p.w;
-    d->height = p->p.h;
+    d->width = width;
+    d->height = height;
     d->format = format;
     return true;
 }

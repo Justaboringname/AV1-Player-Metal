@@ -34,10 +34,13 @@ struct Line: Equatable {
 }
 
 /// Decodes until `limit` frames were seen. Frames before `showFrom` are skipped when unreferenced.
-func run(_ source: MediaSource, _ decoder: VideoDecoder, limit: Int, showFrom: Microseconds = .min) throws -> [Line] {
+func run(
+  _ source: MediaSource, _ decoder: VideoDecoder, limit: Int, showFrom: Microseconds = .min,
+  convert: (CVPixelBuffer) -> CVPixelBuffer = { $0 }
+) throws -> [Line] {
   var lines = [Line]()
   func collect() throws {
-    if let frame = try decoder.finishFrame() { lines.append(Line(pts: frame.pts, hash: digest(frame.image))) }
+    if let frame = try decoder.finishFrame() { lines.append(Line(pts: frame.pts, hash: digest(convert(frame.image)))) }
   }
   let packets = try source.videoPackets(from: 0)
   while lines.count < limit {
@@ -59,6 +62,48 @@ func run(_ source: MediaSource, _ decoder: VideoDecoder, limit: Int, showFrom: M
   }
   if lines.count < limit { try collect() }
   return lines
+}
+
+/// Half the width and height, written as plainly as possible, to check the decoder's own versions.
+func halved(_ image: CVPixelBuffer) -> CVPixelBuffer {
+  let w = CVPixelBufferGetWidth(image), h = CVPixelBufferGetHeight(image)
+  var made: CVPixelBuffer?
+  CVPixelBufferCreate(nil, w / 2, h / 2, CVPixelBufferGetPixelFormatType(image), nil, &made)
+  let out = made!, deep = CVPixelBufferGetBytesPerRowOfPlane(image, 0) >= w * 2
+  let siting = CVBufferCopyAttachment(image, kCVImageBufferChromaLocationTopFieldKey, nil) as? String
+  let onFirstRow = siting == kCVImageBufferChromaLocation_TopLeft as String
+  CVPixelBufferLockBaseAddress(image, .readOnly)
+  CVPixelBufferLockBaseAddress(out, [])
+  func scale<T: FixedWidthInteger>(_: T.Type, shift: Int) {
+    for plane in 0..<2 {
+      let from = CVPixelBufferGetBaseAddressOfPlane(image, plane)!, to = CVPixelBufferGetBaseAddressOfPlane(out, plane)!
+      let fromStride = CVPixelBufferGetBytesPerRowOfPlane(image, plane), toStride = CVPixelBufferGetBytesPerRowOfPlane(out, plane)
+      let lastX = CVPixelBufferGetWidthOfPlane(image, plane) - 1, lastY = CVPixelBufferGetHeightOfPlane(image, plane) - 1
+      let columns = CVPixelBufferGetWidthOfPlane(out, plane), channels = plane + 1
+      DispatchQueue.concurrentPerform(iterations: CVPixelBufferGetHeightOfPlane(out, plane)) { y in
+        let row = (to + y * toStride).assumingMemoryBound(to: T.self)
+        for x in 0..<columns {
+          for c in 0..<channels {
+            var sum = 0, weights = 0
+            for dy in -1...1 {
+              for dx in -1...1 {
+                let wx = plane == 0 ? [0, 1, 1][dx + 1] : [1, 4, 3][dx + 1]
+                let wy = plane == 0 ? [0, 1, 1][dy + 1] : onFirstRow ? [1, 4, 3][dy + 1] : [0, 1, 1][dy + 1]
+                let line = (from + min(max(2 * y + dy, 0), lastY) * fromStride).assumingMemoryBound(to: T.self)
+                sum += wx * wy * (Int(line[min(max(2 * x + dx, 0), lastX) * channels + c]) >> shift)
+                weights += wx * wy
+              }
+            }
+            row[x * channels + c] = T(((sum + weights / 2) / weights) << shift)
+          }
+        }
+      }
+    }
+  }
+  if deep { scale(UInt16.self, shift: 6) } else { scale(UInt8.self, shift: 0) }
+  CVPixelBufferUnlockBaseAddress(out, [])
+  CVPixelBufferUnlockBaseAddress(image, .readOnly)
+  return out
 }
 
 func fail(_ text: String) -> Never {
@@ -94,25 +139,41 @@ func fail(_ text: String) -> Never {
     guard !cpu.isEmpty else { fail("no frames") }
     if arguments.contains("--print") { cpu.forEach { print($0.pts, $0.hash) } }
 
-    let metal = try VideoDecoder(metal: true)
-    guard try run(source, metal, limit: count) == cpu else { fail("Metal deblocking differs from the CPU") }
-    let mixed = try VideoDecoder(metal: true, deblock: AV1DeblockAlternate)
-    guard try run(source, mixed, limit: count) == cpu else { fail("mixed deblocking differs from the CPU") }
-    print("PASS \(cpu.count) frames match on CPU, Metal (\(metal.metalRows) rows, \(metal.metalPredictions) predictions) and mixed (\(mixed.metalRows) rows)")
-    if arguments.contains("--require-metal") && (metal.metalRows == 0 || mixed.metalRows == 0 || metal.metalPredictions == 0) {
-      fail("no eligible Metal rows in this clip")
+    // An 8K decoder holds more than 2 GB. Let go of each one before the next is made.
+    func mixedRows() throws -> Int {
+      let mixed = try VideoDecoder(metal: true, deblock: AV1DeblockAlternate)
+      guard try run(source, mixed, limit: count) == cpu else { fail("mixed deblocking differs from the CPU") }
+      return mixed.metalRows
     }
+    func compareMetal() throws {
+      let half = try mixedRows(), metal = try VideoDecoder(metal: true)
+      guard try run(source, metal, limit: count) == cpu else { fail("Metal deblocking differs from the CPU") }
+      print("PASS \(cpu.count) frames match on CPU, Metal (\(metal.metalRows) rows, \(metal.metalPredictions) predictions) and mixed (\(half) rows)")
+      if arguments.contains("--require-metal") && (metal.metalRows == 0 || half == 0 || metal.metalPredictions == 0) {
+        fail("no eligible Metal rows in this clip")
+      }
+      metal.flush()
+      let middle = cpu.count / 2
+      guard try run(source, metal, limit: count - middle, showFrom: cpu[middle].pts) == Array(cpu[middle...])
+      else { fail("a reused decoder that skips unreferenced frames differs") }
+      print("PASS reusing the decoder and skipping unreferenced frames changes nothing")
+    }
+    try compareMetal()
 
-    metal.flush()
-    let half = cpu[cpu.count / 2].pts
-    guard try run(source, metal, limit: count - cpu.count / 2, showFrom: half) == Array(cpu[(cpu.count / 2)...])
-    else { fail("a reused decoder that skips unreferenced frames differs") }
-    print("PASS reusing the decoder and skipping unreferenced frames changes nothing")
+    if Int(source.video.size.width) % 2 == 0, Int(source.video.size.height) % 2 == 0 {
+      let few = min(12, count), wanted = try run(source, VideoDecoder(metal: false), limit: few, convert: halved)
+      for useMetal in [false, true] {
+        let decoder = try VideoDecoder(metal: useMetal)
+        decoder.setHalfSize(true)
+        guard try run(source, decoder, limit: few) == wanted else { fail("half-size pictures are wrong \(useMetal ? "with" : "without") Metal") }
+      }
+      print("PASS half-size pictures")
+    }
 
     // Two decoders at once, on different settings.
     let results = try await withThrowingTaskGroup(of: [Line].self) { group in
       for mode in [AV1DeblockMetal, AV1DeblockCPU] {
-        group.addTask { try run(source, VideoDecoder(metal: true, deblock: mode), limit: min(60, count)) }
+        group.addTask { try run(source, VideoDecoder(metal: true, deblock: mode, frameDelay: 2), limit: min(60, count)) }
       }
       return try await group.reduce(into: [[Line]]()) { $0.append($1) }
     }

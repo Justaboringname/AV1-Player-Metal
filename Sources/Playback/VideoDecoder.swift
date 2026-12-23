@@ -31,6 +31,12 @@ final class VideoDecoder {
   var metalRows: Int { Int(av1_metal_rows(decoder)) }
   var metalPredictions: Int { Int(av1_metal_predictions(decoder)) }
 
+  /// Produce pictures of half the width and height, starting with the next startFrame.
+  func setHalfSize(_ half: Bool) { av1_set_half_size(decoder, half) }
+
+  /// Trade a little latency for less power.
+  func setUnhurried(_ on: Bool) { av1_set_unhurried(decoder, on) }
+
   /// Start over at a keyframe. Threads, pipelines and picture memory are kept.
   func flush() {
     packing = nil

@@ -234,8 +234,7 @@ final class DownloadCenter {
     }
   }
 
-  /// Completes films that came from elsewhere. Previews need yt-dlp, and YouTube turns away
-  /// clients that ask too often: go slowly, and give up for this session at the first refusal.
+  /// Completes films that came from elsewhere, one at a time and after any download.
   func completeArtwork() {
     guard artwork == nil else { return }
     artwork = Task {
@@ -245,28 +244,22 @@ final class DownloadCenter {
         await fetchArtwork(film.id)
         if Task.isCancelled { return }
       }
-      while !refused, YouTube.isReady, let film = library.films.first(where: { needsPreview($0) }) {
+      while let film = library.films.first(where: { needsPreview($0) }) {
         previewsTried.insert(film.id)
-        try? await Task.sleep(for: .seconds(45))
         while running != nil { try? await Task.sleep(for: .seconds(5)) }
         if Task.isCancelled { return }
-        do {
-          try await YouTube.run(YouTube.preview(film.id, to: library.folder(film.id))) { _ in }
-        } catch {
-          refused = error.localizedDescription == YouTube.botMessage
-        }
+        try? await PreviewMaker.make(from: library.video(film), to: library.previewFile(film.id))
       }
     }
   }
   private var postersTried: Set<String> = []
   private var previewsTried: Set<String> = []
-  private var refused = false
   private func needsPoster(_ film: Film) -> Bool {
     film.page != nil && !postersTried.contains(film.id)
       && (film.channel.isEmpty || !FileManager.default.fileExists(atPath: library.poster(film.id).path))
   }
   private func needsPreview(_ film: Film) -> Bool {
-    film.page != nil && !previewsTried.contains(film.id) && library.preview(film.id) == nil
+    !previewsTried.contains(film.id) && library.preview(film.id) == nil
   }
 }
 

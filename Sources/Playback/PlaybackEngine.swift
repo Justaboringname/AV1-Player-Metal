@@ -65,7 +65,14 @@ final class WakeLock {
 /// A black view with one video layer, rotated the way the file asks for.
 final class VideoSurface: NSView {
   let videoLayer: CALayer
+  /// Called when the video layer covers a different number of screen pixels.
+  var onResize: (() -> Void)?
+  /// Called when the window is covered, minimized or on another space, and when it is back.
+  var onVisibility: ((Bool) -> Void)?
+  /// For tests, whose windows stay behind the desktop picture.
+  static var ignoresOcclusion = false
   private let rotation: CGAffineTransform
+  private var occlusion: NSObjectProtocol?
 
   init(_ layer: CALayer, transform: CGAffineTransform = .identity) {
     videoLayer = layer
@@ -91,5 +98,35 @@ final class VideoSurface: NSView {
     videoLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
     videoLayer.setAffineTransform(rotation)
     CATransaction.commit()
+    onResize?()
+  }
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    if let occlusion { NotificationCenter.default.removeObserver(occlusion) }
+    occlusion = nil
+    guard let window, !Self.ignoresOcclusion else { return }
+    occlusion = NotificationCenter.default.addObserver(
+      forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
+    ) { [weak self] note in
+      MainActor.assumeIsolated {
+        guard let window = note.object as? NSWindow else { return }
+        self?.onVisibility?(window.occlusionState.contains(.visible))
+      }
+    }
+  }
+  override func viewDidChangeBackingProperties() {
+    super.viewDidChangeBackingProperties()
+    onResize?()
+  }
+  /// The size of the video layer in screen pixels. Before it is in a window, the largest screen's.
+  var pixelSize: CGSize {
+    let size = videoLayer.bounds.size
+    if let window, size.width > 0, size.height > 0 {
+      return CGSize(width: size.width * window.backingScaleFactor, height: size.height * window.backingScaleFactor)
+    }
+    let screens = NSScreen.screens.map {
+      CGSize(width: $0.frame.width * $0.backingScaleFactor, height: $0.frame.height * $0.backingScaleFactor)
+    }
+    return screens.max { $0.width * $0.height < $1.width * $1.height } ?? CGSize(width: 1e5, height: 1e5)
   }
 }

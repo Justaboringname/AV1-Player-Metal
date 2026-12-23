@@ -31,6 +31,7 @@ final class VideoFeeder: @unchecked Sendable {
   private var generation = 0
   private var clockGeneration = -1  // the clock shows this request's time
   private var closed = false
+  private var halfSize = false
   private var counters = PlaybackStatistics()
 
   // Used by the decoding thread only.
@@ -65,6 +66,14 @@ final class VideoFeeder: @unchecked Sendable {
       condition.broadcast()
     }
   }
+  /// Stop decoding until the next start(). The last picture stays.
+  func rest() {
+    condition.withLock {
+      generation = -1
+      request = nil
+      condition.broadcast()
+    }
+  }
   /// Call after starting, stopping or changing the speed of the clock.
   func clockChanged(_ generation: Int) {
     condition.withLock {
@@ -72,6 +81,8 @@ final class VideoFeeder: @unchecked Sendable {
       condition.broadcast()
     }
   }
+  /// Whether pictures of half the width and height are all the screen can show.
+  func setHalfSize(_ half: Bool) { condition.withLock { halfSize = half } }
   func close() {
     condition.withLock {
       closed = true
@@ -192,7 +203,10 @@ final class VideoFeeder: @unchecked Sendable {
             }
             if behind && ahead(request) * 2 > capacity { behind = false }
           }
+          decoder.setHalfSize(condition.withLock { halfSize })
           try decoder.startFrame(pts)
+          // The renderer usually has enough before our own limit is reached.
+          decoder.setUnhurried(announced && (!renderer.isReadyForMoreMediaData || ahead(request) * 4 >= capacity * 3))
           if first { try deliver() }
         case .damaged:
           // Frames that refer to a lost one fail too, until the next keyframe.
@@ -262,7 +276,7 @@ final class VideoFeeder: @unchecked Sendable {
         allocator: nil, imageBuffer: frame.image, formatDescriptionOut: &format)
       // Up to 0.4 s of pictures, within a fixed memory budget.
       let bytes = max(1, CVPixelBufferGetDataSize(frame.image))
-      capacity = min(max(Int(0.4 / frameTime), 6), max(7, 500_000_000 / bytes), 40)
+      capacity = min(max(Int(0.4 / frameTime), 6), max(7, 300_000_000 / bytes), 40)
     }
     var timing = CMSampleTimingInfo(
       duration: .invalid, presentationTimeStamp: frame.pts.time, decodeTimeStamp: .invalid)

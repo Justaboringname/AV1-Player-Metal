@@ -10,25 +10,31 @@
  #include <stdio.h>
  #include <inttypes.h>
  
-@@ -680,6 +682,129 @@
+@@ -680,6 +682,134 @@
          }
  }
  
 +/* AV1 Player: collect the inter prediction of a frame for the GPU while its blocks are parsed.
 + * This mirrors dav1d_recon_b_inter: every block recorded here is skipped there. */
-+static void predict_init(Dav1dFrameContext *const f) {
-+    int ok = f->c->n_fc > 1 && f->cur.p.bpc == 10 && f->cur.p.layout == DAV1D_PIXEL_LAYOUT_I420 &&
++static void gpu_init(Dav1dFrameContext *const f) {
++    f->gpu.filter = f->c->n_fc > 1 && f->cur.p.bpc <= 10 &&
++                    f->cur.p.layout == DAV1D_PIXEL_LAYOUT_I420 &&
++                    !f->frame_hdr->super_res.enabled && av1_metal_can_filter(&f->c->allocator);
++    for (int i = 0; i < f->sbh; i++) atomic_store(&f->gpu.filter_rows[i], GPU_ROW_IDLE);
++    atomic_store(&f->gpu.filters_sent, 0);
++
++    int ok = f->c->n_fc > 1 && f->cur.p.bpc <= 10 && f->cur.p.layout == DAV1D_PIXEL_LAYOUT_I420 &&
 +             IS_INTER_OR_SWITCH(f->frame_hdr) && !f->frame_hdr->super_res.enabled &&
 +             av1_metal_can_predict(&f->c->allocator);
-+    f->predict.pictures.current = &f->cur;
++    f->gpu.pictures.current = &f->cur;
 +    for (int i = 0; ok && i < 7; i++) {
 +        const Dav1dPicture *const ref = &f->refp[i].p;
 +        ok = ref->data[0] && ref->p.w == f->cur.p.w && ref->p.h == f->cur.p.h &&
-+             ref->p.bpc == 10 && ref->p.layout == f->cur.p.layout &&
++             ref->p.bpc == f->cur.p.bpc && ref->p.layout == f->cur.p.layout &&
 +             ref->stride[0] == f->cur.stride[0] && ref->stride[1] == f->cur.stride[1];
-+        f->predict.pictures.references[i] = ref;
++        f->gpu.pictures.references[i] = ref;
 +    }
-+    f->predict.enabled = ok;
++    f->gpu.predict = ok;
 +}
 +
 +typedef struct { mv mv; int8_t ref; } Motion;
@@ -48,17 +54,16 @@
 +        row->ops = ops;
 +        row->capacity = capacity;
 +    }
-+    const int ss = !!pl;
-+    const ptrdiff_t stride = f->cur.stride[ss] >> 1;
++    const int ss = !!pl, hbd = f->cur.p.bpc > 8;
++    const ptrdiff_t stride = f->cur.stride[ss] >> hbd;
++    const ptrdiff_t plane = ((uint8_t *) f->cur.data[pl] - (uint8_t *) f->cur.data[0]) >> hbd;
 +    struct PredictOp *const op = &row->ops[row->count++];
-+    op->target = (unsigned) ((uint16_t *) f->cur.data[pl] - (uint16_t *) f->cur.data[0] +
-+                             y * stride + x);
++    op->target = (unsigned) (plane + y * stride + x);
 +    op->flags = ss * PREDICT_CHROMA | (n == 2) * PREDICT_COMPOUND;
 +    // Short sides use their own filters, as in dav1d_mc_subpel_filters.
 +    const int type_h = types[filter_2d] & 3, type_v = types[filter_2d] >> 2;
 +    const int set_h = w > 4 ? type_h : 3 + (type_h & 1), set_v = h > 4 ? type_v : 3 + (type_v & 1);
 +    const int pic_w = (f->cur.p.w + ss) >> ss, pic_h = (f->cur.p.h + ss) >> ss;
-+    const ptrdiff_t plane = (uint16_t *) f->cur.data[pl] - (uint16_t *) f->cur.data[0];
 +    for (int i = 0; i < n; i++) {
 +        const int mvx = motion[i].mv.x, mvy = motion[i].mv.y;
 +        const int src_x = x + (mvx >> (3 + ss)), src_y = y + (mvy >> (3 + ss));
@@ -140,94 +145,126 @@
  static int decode_b(Dav1dTaskContext *const t,
                      const enum BlockLevel bl,
                      const enum BlockSize bs,
-@@ -1960,6 +2085,9 @@
+@@ -1960,6 +2090,9 @@
          const int sby = (t->by - ts->tiling.row_start) >> f->sb_shift;
          int (*const lowest_px)[2] = ts->lowest_pixel[sby];
  
-+        b->drl_idx = f->predict.enabled && record_prediction(t, b, bw4, bh4, has_chroma) ?
++        b->drl_idx = f->gpu.predict && record_prediction(t, b, bw4, bh4, has_chroma) ?
 +                     PREDICTED_ON_GPU : 0;
 +
          // keep track of motion vectors for each reference
          if (b->comp_type == COMP_INTER_NONE) {
              // y
-@@ -2614,6 +2742,10 @@
+@@ -2614,6 +2747,11 @@
      if (IS_INTER_OR_SWITCH(f->frame_hdr) && c->n_fc > 1) {
          const int sby = (t->by - ts->tiling.row_start) >> f->sb_shift;
          int (*const lowest_px)[2] = ts->lowest_pixel[sby];
 +        if (t->frame_thread.pass == 1) {
 +            ts->predict_rows[sby].count = 0;
-+            atomic_store(&ts->predict_rows[sby].state, 0);
++            atomic_store(&ts->predict_rows[sby].state, GPU_ROW_IDLE);
++            atomic_store(&ts->predict_rows[sby].awaited, 0);
 +        }
          for (int n = 0; n < 7; n++)
              for (int m = 0; m < 2; m++)
                  lowest_px[n][m] = INT_MIN;
-@@ -2828,6 +2960,16 @@
+@@ -2828,6 +2966,22 @@
              f->tile_thread.lowest_pixel_mem_sz = lowest_pixel_mem_sz;
          }
          int (*lowest_pixel_ptr)[7][2] = f->tile_thread.lowest_pixel_mem;
-+        if (lowest_pixel_mem_sz > f->predict.n_rows) {
++        if (lowest_pixel_mem_sz > f->gpu.n_rows) {
 +            struct PredictRow *const rows =
-+                realloc(f->predict.rows, lowest_pixel_mem_sz * sizeof(*rows));
++                realloc(f->gpu.rows, lowest_pixel_mem_sz * sizeof(*rows));
 +            if (!rows) goto error;
-+            memset(rows + f->predict.n_rows, 0,
-+                   (lowest_pixel_mem_sz - f->predict.n_rows) * sizeof(*rows));
-+            f->predict.rows = rows;
-+            f->predict.n_rows = lowest_pixel_mem_sz;
++            memset(rows + f->gpu.n_rows, 0,
++                   (lowest_pixel_mem_sz - f->gpu.n_rows) * sizeof(*rows));
++            f->gpu.rows = rows;
++            f->gpu.n_rows = lowest_pixel_mem_sz;
 +        }
-+        predict_init(f);
++        if (f->sbh > f->gpu.n_filter_rows) {
++            atomic_int *const rows = realloc(f->gpu.filter_rows, f->sbh * sizeof(*rows));
++            if (!rows) goto error;
++            f->gpu.filter_rows = rows;
++            f->gpu.n_filter_rows = f->sbh;
++        }
++        gpu_init(f);
          for (int tile_row = 0, tile_row_base = 0; tile_row < f->frame_hdr->tiling.rows;
               tile_row++, tile_row_base += f->frame_hdr->tiling.cols)
          {
-@@ -2835,6 +2977,8 @@
+@@ -2835,6 +2989,8 @@
                                        f->frame_hdr->tiling.row_start_sb[tile_row];
              for (int tile_col = 0; tile_col < f->frame_hdr->tiling.cols; tile_col++) {
                  f->ts[tile_row_base + tile_col].lowest_pixel = lowest_pixel_ptr;
 +                f->ts[tile_row_base + tile_col].predict_rows =
-+                    f->predict.rows + (lowest_pixel_ptr - f->tile_thread.lowest_pixel_mem);
++                    f->gpu.rows + (lowest_pixel_ptr - f->tile_thread.lowest_pixel_mem);
                  lowest_pixel_ptr += tile_row_sb_h;
              }
          }
-@@ -3244,6 +3388,12 @@
+@@ -2861,7 +3017,8 @@
+                 f->frame_thread.cf_sz = 0;
+                 goto error;
+             }
+-            memset(f->frame_thread.cf, 0, (size_t)cf_sz * 128 * 128 / 2);
++            if ((size_t)cf_sz * 128 * 128 / 2 < LARGE_ALLOCATION) // Large ones start as zeros.
++                memset(f->frame_thread.cf, 0, (size_t)cf_sz * 128 * 128 / 2);
+             f->frame_thread.cf_sz = cf_sz;
+         }
  
+@@ -3245,12 +3402,21 @@
  void dav1d_decode_frame_exit(Dav1dFrameContext *const f, int retval) {
      const Dav1dContext *const c = f->c;
-+
-+    // Only after an error can predictions still be running here.
-+    while (atomic_load(&f->predict.running)) {
+ 
++    // Only after an error can the GPU still be working on this frame.
++    while (atomic_load(&f->gpu.running)) {
 +        const struct timespec pause = { .tv_nsec = 100000 };
 +        nanosleep(&pause, NULL);
 +    }
- 
++
      if (f->sr_cur.p.data[0])
          atomic_init(&f->task_thread.error, 0);
+ 
+-    if (c->n_fc > 1 && retval && f->frame_thread.cf) {
+-        memset(f->frame_thread.cf, 0,
+-               (size_t)f->frame_thread.cf_sz * 128 * 128 / 2);
++    // AV1 Player: also give back what a keyframe needed. Other frames use a fraction of it.
++    const int intra = f->frame_hdr && IS_KEY_OR_INTRA(f->frame_hdr);
++    if (c->n_fc > 1 && (retval || intra) && f->frame_thread.cf) {
++        const size_t cf_bytes = (size_t)f->frame_thread.cf_sz * 128 * 128 / 2;
++        if (!av1_clear_large(f->frame_thread.cf, cf_bytes) && retval)
++            memset(f->frame_thread.cf, 0, cf_bytes);
+     }
+     for (int i = 0; i < 7; i++) {
+         if (f->refp[i].p.frame_hdr) {
 --- a/dav1d-1.5.4/src/internal.h
 +++ b/dav1d-1.5.4/src/internal.h
 @@ -39,6 +39,8 @@
  
  #include "common/attributes.h"
  
-+#include "PredictOp.h" // AV1 Player: GPU motion compensation
++#include "PredictOp.h" // AV1 Player: work for the GPU
 +
  #include "src/cdef.h"
  #include "src/cdf.h"
  #include "src/data.h"
-@@ -349,6 +351,15 @@
+@@ -349,6 +351,18 @@
          int (*lowest_pixel_mem)[7][2];
          int lowest_pixel_mem_sz;
      } tile_thread;
 +
-+    // AV1 Player: GPU motion compensation
++    // AV1 Player: work for the GPU
 +    struct {
-+        int enabled; // for this frame
-+        atomic_int running;
++        int predict, filter; // for this frame: motion compensation, deblocking
++        atomic_int running; // rows of both kinds
 +        struct PredictRow *rows; // parallel to lowest_pixel_mem
 +        int n_rows;
 +        struct PredictFrame pictures;
-+    } predict;
++        atomic_int *filter_rows; // one state per superblock row
++        int n_filter_rows;
++        atomic_int filters_sent;
++    } gpu;
  };
  
  struct Dav1dTileState {
-@@ -371,6 +382,7 @@
+@@ -371,6 +385,7 @@
      // in fullpel units, [0] = Y, [1] = UV, used for progress requirements
      // each entry is one tile-sbrow; middle index is refidx
      int (*lowest_pixel)[7][2];
@@ -249,71 +286,53 @@
      uint8_t intra, seg_id, skip_mode, skip, uvtx;
 --- a/dav1d-1.5.4/src/lf_apply_tmpl.c
 +++ b/dav1d-1.5.4/src/lf_apply_tmpl.c
-@@ -310,6 +310,29 @@
+@@ -310,6 +310,37 @@
      }
  }
  
 +
-+/* AV1 Player: optional Metal deblocking. See Sources/Codec/MetalBackend.m.
-+ * The kernel reads these structs as raw words, so pin the layout it expects. */
++/* AV1 Player: optional Metal deblocking. See Sources/Codec/MetalBackend.m, which reads these
++ * structs as raw words, so pin the layout it expects. */
 +#include <stddef.h>
 +_Static_assert(offsetof(Av1Filter, filter_y) == 0 &&
 +               offsetof(Av1Filter, filter_uv) == 192 * 4 &&
 +               sizeof(((Av1Filter *) 0)->filter_y[0][0]) == 3 * 4 &&
 +               sizeof(((Av1Filter *) 0)->filter_uv[0][0]) == 2 * 4 &&
-+               sizeof(Av1Filter) % 4 == 0, "deblock.metal expects this Av1Filter layout");
++               sizeof(Av1Filter) % 4 == 0, "MetalBackend.m expects this Av1Filter layout");
 +_Static_assert(offsetof(Av1FilterLUT, e) == 0 && offsetof(Av1FilterLUT, i) == 64,
 +               "deblock.metal expects this Av1FilterLUT layout");
-+extern int av1_metal_can_filter(const Dav1dPicAllocator *allocator, const Dav1dPicture *p);
-+extern int av1_metal_filter(void *cookie, const Dav1dPicture *p, const void *masks, int mask_step,
-+                            const void *levels, int level_step, const void *lut,
-+                            int sby, int h4, const void *uv_levels);
 +
-+static int use_metal(const Dav1dFrameContext *const f) {
-+    return BITDEPTH == 16 && f->seq_hdr->sb128 && f->cur.p.bpc == 10 &&
-+           f->cur.p.layout == DAV1D_PIXEL_LAYOUT_I420 &&
-+           !f->frame_hdr->super_res.enabled && f->cur.p.w % 128 == 0 &&
-+           av1_metal_can_filter(&f->c->allocator, &f->cur);
++/* Both directions of one superblock row. Returns 0 to leave it to the CPU. */
++static int filter_on_gpu(const Dav1dFrameContext *const f, const Av1Filter *const lflvl,
++                         const int sby, const int starty4, const int endy4)
++{
++    const int first = sby * f->sb_step;
++    atomic_int *const state = &f->gpu.filter_rows[sby];
++    atomic_int *const running = (atomic_int *) &f->gpu.running;
++    atomic_fetch_add(running, 1);
++    atomic_store(state, GPU_ROW_RUNNING);
++    const int has_uv = f->frame_hdr->loopfilter.level_u || f->frame_hdr->loopfilter.level_v;
++    if (av1_metal_filter(f->c->allocator.cookie, (void *) f, state, &f->cur, lflvl,
++                         sizeof(Av1Filter), f->lf.level + f->b4_stride * first,
++                         has_uv ? f->lf.level + f->b4_stride * (first >> 1) : NULL,
++                         (int) f->b4_stride, &f->lf.lim_lut, first * 4, starty4, endy4)) return 1;
++    atomic_store(state, GPU_ROW_IDLE);
++    atomic_fetch_sub(running, 1);
++    return 0;
 +}
 +
  void bytefn(dav1d_loopfilter_sbrow_cols)(const Dav1dFrameContext *const f,
                                           pixel *const p[3], Av1Filter *const lflvl,
                                           int sby, const int start_of_tile_row)
-@@ -400,6 +423,9 @@
+@@ -399,6 +430,8 @@
+             }
          }
      }
- 
-+    // The row pass sends both directions to the GPU in one command buffer.
-+    if (use_metal(f)) return;
 +
-     pixel *ptr;
-     uint8_t (*level_ptr)[4] = f->lf.level + f->b4_stride * sby * sbsz;
-     for (ptr = p[0], have_left = 0, x = 0; x < f->sb128w;
-@@ -443,6 +469,24 @@
++    if (f->gpu.filter && filter_on_gpu(f, lflvl, sby, starty4, endy4)) return;
  
      pixel *ptr;
      uint8_t (*level_ptr)[4] = f->lf.level + f->b4_stride * sby * sbsz;
-+    if (use_metal(f)) {
-+        const uint8_t (*const uv)[4] =
-+            f->frame_hdr->loopfilter.level_u || f->frame_hdr->loopfilter.level_v ?
-+            f->lf.level + f->b4_stride * sby * 16 : NULL;
-+        if (av1_metal_filter(f->c->allocator.cookie, &f->cur, lflvl, sizeof(Av1Filter),
-+                             level_ptr, (int) f->b4_stride, &f->lf.lim_lut, sby, endy4, uv))
-+            return;
-+        // The GPU declined this row: run the deferred column pass here.
-+        for (x = 0; x < f->sb128w; x++) {
-+            filter_plane_cols_y(f, x > 0, level_ptr + 32 * x, f->b4_stride,
-+                                lflvl[x].filter_y[0], p[0] + 128 * x, f->cur.stride[0],
-+                                32, 0, endy4);
-+            if (uv)
-+                filter_plane_cols_uv(f, x > 0, uv + 16 * x, f->b4_stride,
-+                                     lflvl[x].filter_uv[0], p[1] + 64 * x, p[2] + 64 * x,
-+                                     f->cur.stride[1], 16, 0, uv_endy4, 1);
-+        }
-+    }
-     for (ptr = p[0], x = 0; x < f->sb128w; x++, ptr += 128, level_ptr += 32) {
-         filter_plane_rows_y(f, have_top, level_ptr, f->b4_stride,
-                             lflvl[x].filter_y[1], ptr, f->cur.stride[0],
 --- a/dav1d-1.5.4/src/lib.c
 +++ b/dav1d-1.5.4/src/lib.c
 @@ -29,6 +29,7 @@
@@ -342,52 +361,239 @@
          atomic_store(&c->task_thread.cond_signaled, 0);
          pthread_mutex_unlock(&c->task_thread.lock);
      }
-+    // The GPU may still be writing predictions into pictures that are about to be released.
++    // The GPU may still be writing to pictures that are about to be released.
 +    if (av1_metal_owns(&c->allocator)) av1_metal_drain(c->allocator.cookie);
  
      if (c->n_fc > 1) {
          for (unsigned n = 0, next = c->frame_thread.next; n < c->n_fc; n++, next++) {
-@@ -641,6 +651,9 @@
+@@ -641,6 +651,10 @@
          // clean-up threading stuff
          if (c->n_fc > 1) {
              dav1d_free(f->tile_thread.lowest_pixel_mem);
-+            for (int i = 0; i < f->predict.n_rows; i++)
-+                free(f->predict.rows[i].ops);
-+            free(f->predict.rows);
++            for (int i = 0; i < f->gpu.n_rows; i++)
++                free(f->gpu.rows[i].ops);
++            free(f->gpu.rows);
++            free(f->gpu.filter_rows);
              dav1d_free(f->frame_thread.b);
              dav1d_free_aligned(f->frame_thread.cbi);
              dav1d_free_aligned(f->frame_thread.pal_idx);
+--- a/dav1d-1.5.4/src/mem.c
++++ b/dav1d-1.5.4/src/mem.c
+@@ -31,6 +31,38 @@
+ 
+ #include "src/internal.h"
+ 
++#include <malloc/malloc.h>
++#include <sys/mman.h>
++
++enum { LARGE_HEADER = 16384 }; // one page, which holds the size
++
++void *av1_alloc_large(const size_t sz) {
++    const size_t total = sz + LARGE_HEADER;
++    char *const base = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
++    if (base == MAP_FAILED) return NULL;
++    *(size_t *) base = total;
++    return base + LARGE_HEADER;
++}
++
++static int is_large(const void *const ptr) {
++    return !((uintptr_t) ptr & (LARGE_HEADER - 1)) && !malloc_size(ptr);
++}
++
++void av1_free(void *const ptr) {
++    if (!ptr) return;
++    if (!is_large(ptr)) {
++        free(ptr);
++        return;
++    }
++    char *const base = (char *) ptr - LARGE_HEADER;
++    munmap(base, *(size_t *) base);
++}
++
++int av1_clear_large(void *const ptr, const size_t sz) {
++    return is_large(ptr) && mmap(ptr, ROUND_UP(sz, LARGE_HEADER), PROT_READ | PROT_WRITE,
++                                 MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) != MAP_FAILED;
++}
++
+ #if TRACK_HEAP_ALLOCATIONS
+ #include <stdio.h>
+ 
+--- a/dav1d-1.5.4/src/mem.h
++++ b/dav1d-1.5.4/src/mem.h
+@@ -86,8 +86,20 @@
+  * Allocate align-byte aligned memory. The return value can be released
+  * by calling the dav1d_free_aligned() function.
+  */
++/* AV1 Player: large buffers come straight from the system. Their pages take no memory before they
++ * are used, and all of it is returned when they are freed; malloc would keep hundreds of
++ * megabytes for later. */
++#define LARGE_ALLOCATION ((size_t) 1 << 20)
++void *av1_alloc_large(size_t sz);
++void av1_free(void *ptr); // also takes pointers from malloc
++int av1_clear_large(void *ptr, size_t sz); // zero by returning the pages; 0 if ptr is not large
++static inline void *av1_malloc(const size_t sz) {
++    return sz >= LARGE_ALLOCATION ? av1_alloc_large(sz) : malloc(sz);
++}
++
+ static inline void *dav1d_alloc_aligned_internal(const size_t sz, const size_t align) {
+     assert(!(align & (align - 1)));
++    if (sz >= LARGE_ALLOCATION) return av1_alloc_large(sz);
+ #ifdef _WIN32
+     return _aligned_malloc(sz, align);
+ #elif HAVE_POSIX_MEMALIGN
+@@ -114,7 +126,7 @@
+ #ifdef _WIN32
+     _aligned_free(ptr);
+ #elif HAVE_POSIX_MEMALIGN || HAVE_MEMALIGN || HAVE_ALIGNED_ALLOC
+-    free(ptr);
++    av1_free(ptr);
+ #else
+     if (ptr) free(((void **)ptr)[-1]);
+ #endif
+@@ -129,10 +141,10 @@
+ void dav1d_log_alloc_stats(Dav1dContext *c);
+ #else
+ #define dav1d_mem_pool_init(type, pool) dav1d_mem_pool_init(pool)
+-#define dav1d_malloc(type, sz) malloc(sz)
++#define dav1d_malloc(type, sz) av1_malloc(sz)
+ #define dav1d_realloc(type, ptr, sz) realloc(ptr, sz)
+ #define dav1d_alloc_aligned(type, sz, align) dav1d_alloc_aligned_internal(sz, align)
+-#define dav1d_free(ptr) free(ptr)
++#define dav1d_free(ptr) av1_free(ptr)
+ #define dav1d_free_aligned(ptr) dav1d_free_aligned_internal(ptr)
+ #endif /* TRACK_HEAP_ALLOCATIONS */
+ 
 --- a/dav1d-1.5.4/src/recon_tmpl.c
 +++ b/dav1d-1.5.4/src/recon_tmpl.c
-@@ -1580,7 +1580,9 @@
+@@ -728,6 +728,16 @@
+     return eob;
+ }
+ 
++/* AV1 Player: blocks without coefficients take no space between the passes. At high resolutions
++ * that is most of them. */
++static inline void advance_coefs(Dav1dTileState *const ts, const int p, const int eob,
++                                 const TxfmInfo *const t_dim)
++{
++    if (eob >= 0)
++        ts->frame_thread[p].cf = (coef *) ts->frame_thread[p].cf +
++                                 imin(t_dim->w, 8) * imin(t_dim->h, 8) * 16;
++}
++
+ static void read_coef_tree(Dav1dTaskContext *const t,
+                            const enum BlockSize bs, const Av1Block *const b,
+                            const enum RectTxfmSize ytx, const int depth,
+@@ -780,7 +790,6 @@
+             const int p = t->frame_thread.pass & 1;
+             assert(ts->frame_thread[p].cf);
+             cf = ts->frame_thread[p].cf;
+-            ts->frame_thread[p].cf += imin(t_dim->w, 8) * imin(t_dim->h, 8) * 16;
+         } else {
+             cf = bitfn(t->cf);
+         }
+@@ -807,6 +816,8 @@
+             eob  = cbi >> 5;
+             txtp = cbi & 0x1f;
+         }
++        if (t->frame_thread.pass)
++            advance_coefs(ts, t->frame_thread.pass & 1, eob, t_dim);
+         if (!(t->frame_thread.pass & 1)) {
+             assert(dst);
+             if (eob >= 0) {
+@@ -886,7 +897,7 @@
+                             printf("Post-y-cf-blk[tx=%d,txtp=%d,eob=%d]: r=%d\n",
+                                    b->tx, txtp, eob, ts->msac.rng);
+                         *ts->frame_thread[1].cbi++ = eob * (1 << 5) + txtp;
+-                        ts->frame_thread[1].cf += imin(t_dim->w, 8) * imin(t_dim->h, 8) * 16;
++                        advance_coefs(ts, 1, eob, t_dim);
+                         dav1d_memset_likely_pow2(&t->a->lcoef[bx4 + x], cf_ctx, imin(t_dim->w, f->bw - t->bx));
+                         dav1d_memset_likely_pow2(&t->l.lcoef[by4 + y], cf_ctx, imin(t_dim->h, f->bh - t->by));
+                     }
+@@ -921,7 +932,7 @@
+                                    "txtp=%d,eob=%d]: r=%d\n",
+                                    pl, b->uvtx, txtp, eob, ts->msac.rng);
+                         *ts->frame_thread[1].cbi++ = eob * (1 << 5) + txtp;
+-                        ts->frame_thread[1].cf += uv_t_dim->w * uv_t_dim->h * 16;
++                        advance_coefs(ts, 1, eob, uv_t_dim);
+                         int ctw = imin(uv_t_dim->w, (f->bw - t->bx + ss_hor) >> ss_hor);
+                         int cth = imin(uv_t_dim->h, (f->bh - t->by + ss_ver) >> ss_ver);
+                         dav1d_memset_likely_pow2(&t->a->ccoef[pl][cbx4 + x], cf_ctx, ctw);
+@@ -1298,8 +1309,8 @@
+                             const int p = t->frame_thread.pass & 1;
+                             const int cbi = *ts->frame_thread[p].cbi++;
+                             cf = ts->frame_thread[p].cf;
+-                            ts->frame_thread[p].cf += imin(t_dim->w, 8) * imin(t_dim->h, 8) * 16;
+                             eob  = cbi >> 5;
++                            advance_coefs(ts, p, eob, t_dim);
+                             txtp = cbi & 0x1f;
+                         } else {
+                             uint8_t cf_ctx;
+@@ -1510,8 +1521,8 @@
+                                 const int p = t->frame_thread.pass & 1;
+                                 const int cbi = *ts->frame_thread[p].cbi++;
+                                 cf = ts->frame_thread[p].cf;
+-                                ts->frame_thread[p].cf += uv_t_dim->w * uv_t_dim->h * 16;
+                                 eob  = cbi >> 5;
++                                advance_coefs(ts, p, eob, uv_t_dim);
+                                 txtp = cbi & 0x1f;
+                             } else {
+                                 uint8_t cf_ctx;
+@@ -1580,7 +1591,9 @@
          4 * (t->by * PXSTRIDE(f->cur.stride[0]) + t->bx);
      const ptrdiff_t uvdstoff =
          4 * ((t->bx >> ss_hor) + (t->by >> ss_ver) * PXSTRIDE(f->cur.stride[1]));
 -    if (IS_KEY_OR_INTRA(f->frame_hdr)) {
-+    if (t->frame_thread.pass == 2 && f->predict.enabled && b->drl_idx == PREDICTED_ON_GPU) {
++    if (t->frame_thread.pass == 2 && f->gpu.predict && b->drl_idx == PREDICTED_ON_GPU) {
 +        // AV1 Player: already in the picture
 +    } else if (IS_KEY_OR_INTRA(f->frame_hdr)) {
          // intrabc
          assert(!f->frame_hdr->super_res.enabled);
          res = mc(t, dst, NULL, f->cur.stride[0], bw4, bh4, t->bx, t->by, 0,
+@@ -1939,8 +1952,8 @@
+                             const int p = t->frame_thread.pass & 1;
+                             const int cbi = *ts->frame_thread[p].cbi++;
+                             cf = ts->frame_thread[p].cf;
+-                            ts->frame_thread[p].cf += uvtx->w * uvtx->h * 16;
+                             eob  = cbi >> 5;
++                            advance_coefs(ts, p, eob, uvtx);
+                             txtp = cbi & 0x1f;
+                         } else {
+                             uint8_t cf_ctx;
+@@ -2012,7 +2025,9 @@
+     };
+     Av1Filter *mask = f->lf.mask + (sby >> !f->seq_hdr->sb128) * f->sb128w;
+     if (f->c->inloop_filters & DAV1D_INLOOPFILTER_DEBLOCK &&
+-        (f->frame_hdr->loopfilter.level_y[0] || f->frame_hdr->loopfilter.level_y[1]))
++        (f->frame_hdr->loopfilter.level_y[0] || f->frame_hdr->loopfilter.level_y[1]) &&
++        // AV1 Player: unless the GPU did both directions
++        !(f->gpu.filter && atomic_load(&f->gpu.filter_rows[sby]) == GPU_ROW_DONE))
+     {
+         bytefn(dav1d_loopfilter_sbrow_rows)(f, p, mask, sby);
+     }
 --- a/dav1d-1.5.4/src/thread_task.c
 +++ b/dav1d-1.5.4/src/thread_task.c
-@@ -95,6 +95,41 @@
+@@ -95,6 +95,77 @@
      }
  }
  
-+/* AV1 Player: the GPU finished these rows. Must not take the task lock: after an error, a worker
-+ * waits in dav1d_decode_frame_exit for exactly this while holding it. */
-+void av1_predictions_done(void *const *contexts, struct PredictRow *const *rows, const int count) {
-+    for (int i = 0; i < count; i++) {
-+        Dav1dFrameContext *const f = contexts[i];
-+        atomic_store(&rows[i]->state, 2);
-+        atomic_fetch_sub(&f->predict.running, 1);
-+    }
++/* AV1 Player: the GPU finished a row. Must not take the task lock: after an error, a worker waits in
++ * dav1d_decode_frame_exit for exactly this while holding it. The frame may be gone afterwards. */
++int av1_prediction_done(void *const context, struct PredictRow *const row) {
++    Dav1dFrameContext *const f = context;
++    atomic_store(&row->state, GPU_ROW_DONE);
++    const int awaited = atomic_load(&row->awaited);
++    atomic_fetch_sub(&f->gpu.running, 1);
++    return awaited;
++}
++
++int av1_filter_done(void *const context, atomic_int *const state) {
++    Dav1dFrameContext *const f = context;
++    atomic_store(state, GPU_ROW_DONE);
++    atomic_fetch_sub(&f->gpu.running, 1);
++    return 1;
 +}
 +
 +/* Then let the tasks that waited for them run. All contexts belong to one decoder. */
-+void av1_predictions_wake(void *const *contexts, const int count) {
++void av1_rows_wake(void *const *const contexts, const int count) {
 +    struct TaskThreadData *const ttd = ((Dav1dFrameContext *) contexts[0])->task_thread.ttd;
 +    pthread_mutex_lock(&ttd->lock);
 +    for (int i = 0; i < count; i++) {
@@ -399,27 +605,94 @@
 +    pthread_mutex_unlock(&ttd->lock);
 +}
 +
-+/* Returns 1 while the row's predictions are not in the picture yet. Sends them when needed.
-+ * The caller has checked that the references are complete. */
-+static int predictions_pending(Dav1dFrameContext *const f, struct PredictRow *const row) {
-+    if (!row->count || atomic_load(&row->state) == 2) return 0;
-+    int expected = 0;
-+    if (atomic_compare_exchange_strong(&row->state, &expected, 1)) {
-+        atomic_fetch_add(&f->predict.running, 1);
-+        av1_metal_predict(f->c->allocator.cookie, &f->predict.pictures, f, row);
++static void send_predictions(Dav1dFrameContext *const f, struct PredictRow *const row) {
++    int expected = GPU_ROW_IDLE;
++    if (!row->count || !atomic_compare_exchange_strong(&row->state, &expected, GPU_ROW_RUNNING))
++        return;
++    atomic_fetch_add(&f->gpu.running, 1);
++    av1_metal_predict(f->c->allocator.cookie, &f->gpu.pictures, f, row);
++}
++
++/* What check_tile() asks of the references, for a later superblock row of the same tile. */
++static int references_complete(const Dav1dFrameContext *const f, const int (*const lowest_px)[2]) {
++    for (int n = 0; n < 7; n++) {
++        const int y = lowest_px[n][0] == INT_MIN ? INT_MIN : lowest_px[n][0] + 8;
++        const int uv = lowest_px[n][1] == INT_MIN ? INT_MIN : lowest_px[n][1] * 2 + 8;
++        if (imax(y, uv) == INT_MIN) continue;
++        const unsigned progress = atomic_load(&f->refp[n].progress[1]);
++        if (progress == FRAME_ERROR ||
++            progress < (unsigned) iclip(imax(y, uv), 1, f->refp[n].p.p.h)) return 0;
 +    }
 +    return 1;
++}
++
++/* Returns 1 while the predictions of a row are not in the picture yet. Sends them when needed,
++ * along with later rows that are parsed and whose references are complete. That makes large
++ * batches, and those rows will not have to wait. Nothing else touches a row before it is
++ * reconstructed. The caller has checked the references of the first row. */
++static int predictions_pending(Dav1dFrameContext *const f, Dav1dTileState *const ts, const int first) {
++    struct PredictRow *const row = &ts->predict_rows[first];
++    send_predictions(f, row);
++    const int progress = atomic_load(&ts->progress[1]);
++    const int parsed = progress == TILE_ERROR ? 0 : progress - (ts->tiling.row_start >> f->sb_shift);
++    for (int i = first + 1; i < parsed; i++) {
++        struct PredictRow *const later = &ts->predict_rows[i];
++        if (atomic_load(&later->state) != GPU_ROW_IDLE) continue;
++        if (!references_complete(f, ts->lowest_pixel[i])) break;
++        send_predictions(f, later);
++    }
++    if (!row->count || atomic_load(&row->state) == GPU_ROW_DONE) return 0;
++    atomic_store(&row->awaited, 1);
++    return atomic_load(&row->state) != GPU_ROW_DONE;
 +}
 +
  static void insert_tasks_between(Dav1dFrameContext *const f,
                                   Dav1dTask *const first, Dav1dTask *const last,
                                   Dav1dTask *const a, Dav1dTask *const b,
-@@ -434,6 +469,8 @@
+@@ -434,6 +505,8 @@
              if (p3 < lowest) return 1;
              atomic_fetch_or(&f->task_thread.error, p3 == FRAME_ERROR);
          }
-+        if (!tp && f->predict.enabled && !atomic_load(&f->task_thread.error))
-+            return predictions_pending(f, &ts->predict_rows[tile_sby]);
++        if (!tp && f->gpu.predict && !atomic_load(&f->task_thread.error))
++            return predictions_pending(f, ts, tile_sby);
      }
      return 0;
  }
+@@ -614,6 +687,9 @@
+                         goto found;
+                 } else if (t->recon_progress) {
+                     const int p = t->type == DAV1D_TASK_TYPE_ENTROPY_PROGRESS;
++                    // AV1 Player: the GPU takes deblocking rows in order
++                    if (t->type == DAV1D_TASK_TYPE_DEBLOCK_COLS && f->gpu.filter &&
++                        atomic_load(&f->gpu.filters_sent) < t->sby) goto next;
+                     int error = atomic_load(&f->task_thread.error);
+                     assert(!atomic_load(&f->task_thread.done[p]) || error);
+                     const int tile_row_base = f->frame_hdr->tiling.cols *
+@@ -649,7 +725,9 @@
+                     if (p1 & (1U << ((t->sby - 1) & 31)))
+                         goto found;
+                 } else {
+-                    assert(t->deblock_progress);
++                    assert(t->deblock_progress || f->gpu.filter);
++                    if (f->gpu.filter &&
++                        atomic_load(&f->gpu.filter_rows[t->sby]) == GPU_ROW_RUNNING) goto next;
+                     const int p1 = atomic_load(&f->frame_thread.deblock_progress);
+                     if (p1 >= t->deblock_progress) {
+                         atomic_fetch_or(&f->task_thread.error, p1 == TILE_ERROR);
+@@ -793,6 +871,16 @@
+         case DAV1D_TASK_TYPE_DEBLOCK_COLS:
+             if (!atomic_load(&f->task_thread.error))
+                 f->bd_fn.filter_sbrow_deblock_cols(f, sby);
++            if (c->n_fc > 1 && f->gpu.filter) {
++                // AV1 Player: the rest of this row waits for the GPU. The next row does not.
++                atomic_store(&f->gpu.filters_sent, sby + 1);
++                t->type = DAV1D_TASK_TYPE_DEBLOCK_ROWS;
++                t->recon_progress = 0;
++                t->deblock_progress = sby;
++                add_pending(f, t);
++                pthread_mutex_lock(&ttd->lock);
++                continue;
++            }
+             if (ensure_progress(ttd, f, t, DAV1D_TASK_TYPE_DEBLOCK_ROWS,
+                                 &f->frame_thread.deblock_progress,
+                                 &t->deblock_progress)) continue;

@@ -19,8 +19,9 @@ final class AppModel {
   /// The link field has the keyboard.
   var isTyping = false
   /// Previews run only while somebody can see them.
-  var isBrowsing: Bool { player == nil && windowIsVisible }
-  private var windowIsVisible = true
+  var isBrowsing: Bool { player == nil && windowIsVisible && appIsActive }
+  private var windowIsVisible = false
+  private var appIsActive = false
   private(set) var notice: String?
   struct Incoming: Identifiable {
     let id = UUID()
@@ -42,6 +43,11 @@ final class AppModel {
         guard let window = note.object as? NSWindow, window.identifier?.rawValue.hasPrefix("main") == true else { return }
         let visible = window.occlusionState.contains(.visible)
         if AppModel.shared.windowIsVisible != visible { AppModel.shared.windowIsVisible = visible }
+      }
+    }
+    for (name, active) in [(NSApplication.didBecomeActiveNotification, true), (NSApplication.didResignActiveNotification, false)] {
+      NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { _ in
+        MainActor.assumeIsolated { AppModel.shared.appIsActive = active }
       }
     }
   }

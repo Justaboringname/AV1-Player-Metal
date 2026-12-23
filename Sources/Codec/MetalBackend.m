@@ -19,7 +19,9 @@ static os_log_t gpuLog(void) {
 @interface MetalShared : NSObject {
 @public
     id<MTLDevice> device;
-    id<MTLComputePipelineState> pack, deblock, predict[3]; // predict: see kernelFor()
+    id<MTLComputePipelineState> pack, packHalf;
+    id<MTLComputePipelineState> deblock[2], predict[2][3]; // [8 or 10 bits][see kernelFor()]
+    BOOL predicts;
 }
 @end
 @implementation MetalShared
@@ -30,11 +32,18 @@ static os_log_t gpuLog(void) {
         MetalShared *s = [MetalShared new];
         s->device = MTLCreateSystemDefaultDevice();
         s->pack = [s pipeline:@"pack_p010" source:packShader];
-        s->deblock = [s pipeline:@"deblock10" source:deblockShader];
-        s->predict[0] = [s pipeline:@"predict_rows" source:predictShader];
-        s->predict[1] = [s pipeline:@"predict_both" source:predictShader];
-        s->predict[2] = [s pipeline:@"predict_edge" source:predictShader];
-        if (s->pack) shared = s;
+        s->packHalf = [s pipeline:@"pack_half" source:packShader];
+        s->predicts = YES;
+        for (int deep = 0; deep < 2; deep++) {
+            NSString *(^name)(NSString *) = ^(NSString *base) { return [base stringByAppendingString:deep ? @"_10" : @"_8"]; };
+            s->deblock[deep] = [s pipeline:name(@"deblock") source:deblockShader];
+            int k = 0;
+            for (NSString *kernel in @[ @"predict_rows", @"predict_both", @"predict_edge" ]) {
+                s->predict[deep][k] = [s pipeline:name(kernel) source:predictShader];
+                s->predicts = s->predicts && s->predict[deep][k++];
+            }
+        }
+        if (s->pack && s->packHalf) shared = s;
     });
     return shared;
 }
@@ -61,20 +70,38 @@ typedef struct {
     struct PredictPictures pictures;
     struct PredictRow *row;
     void *context;
+    bool deep; // 10 bits
 } PredictJob;
+typedef struct {
+    __unsafe_unretained id<MTLBuffer> target;
+    void *edges; // retained id<MTLBuffer>: the limits, then vertical edges, then horizontal ones
+    NSUInteger count[2];
+    struct DeblockArgs args;
+    atomic_int *state;
+    void *context;
+    bool deep;
+} FilterJob;
+enum { edgeStart = 256 }; // room for the limits
+
+// Work that dav1d's threads hand over. It leaves in one command buffer.
+typedef struct {
+    PredictJob *predictions;
+    FilterJob *filters;
+    int predictionCount, predictionCapacity, filterCount, filterCapacity;
+} Batch;
 
 @implementation MetalBackend {
     MetalShared *metal;
-    id<MTLCommandQueue> filterQueue, packQueue, predictQueue;
-    // Motion compensation. Rows that arrive while the GPU is busy share the next command buffer.
-    dispatch_queue_t predictEncoding, predictWaking;
-    pthread_mutex_t predictLock;
-    pthread_cond_t predictIdle;
-    PredictJob *jobs;
-    int jobCount, jobCapacity, unfinishedJobs, predictBatches;
-    bool encodingScheduled;
-    NSMutableArray<id<MTLBuffer>> *freeWork;
-    NSMutableArray<id<MTLBuffer>> *freePictures, *freeScratch;
+    id<MTLCommandQueue> workQueue, packQueue;
+    // Motion compensation and deblocking. Rows that arrive while the GPU is busy share the next
+    // command buffer: many small ones keep the GPU awake and at a high clock.
+    dispatch_queue_t encoding, waking;
+    pthread_mutex_t lock;
+    pthread_cond_t idle;
+    Batch waiting;
+    int unfinishedRows, runningBatches;
+    bool encodingScheduled, filtersRunning;
+    NSMutableArray<id<MTLBuffer>> *freeWork, *freeEdges, *freePictures;
     NSMutableDictionary<NSNumber *, id<MTLTexture>> *targets; // Keyed by IOSurface ID and plane.
     id residency;                                             // MTLResidencySet, macOS 15 and later.
     id<MTLCommandBuffer> packing;
@@ -88,22 +115,19 @@ typedef struct {
     self = [super init];
     metal = [MetalShared shared];
     if (!self || !metal) return nil;
-    mode = metal->deblock ? deblocking : AV1DeblockCPU;
-    filterQueue = [metal->device newCommandQueue];
+    mode = metal->deblock[0] && metal->deblock[1] ? deblocking : AV1DeblockCPU;
+    workQueue = [metal->device newCommandQueue];
     packQueue = [metal->device newCommandQueue];
-    predictQueue = [metal->device newCommandQueue];
-    if (!filterQueue || !packQueue || !predictQueue) return nil;
-    predictEncoding = dispatch_queue_create_with_target(
-        "local.av1play.predict", DISPATCH_QUEUE_SERIAL,
-        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
-    predictWaking = dispatch_queue_create_with_target(
-        "local.av1play.predict.wake", DISPATCH_QUEUE_SERIAL,
-        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
-    pthread_mutex_init(&predictLock, NULL);
-    pthread_cond_init(&predictIdle, NULL);
+    if (!workQueue || !packQueue) return nil;
+    encoding = dispatch_queue_create_with_target("local.av1play.encode", DISPATCH_QUEUE_SERIAL,
+                                                 dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+    waking = dispatch_queue_create_with_target("local.av1play.wake", DISPATCH_QUEUE_SERIAL,
+                                               dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+    pthread_mutex_init(&lock, NULL);
+    pthread_cond_init(&idle, NULL);
     freeWork = [NSMutableArray new];
+    freeEdges = [NSMutableArray new];
     freePictures = [NSMutableArray new];
-    freeScratch = [NSMutableArray new];
     targets = [NSMutableDictionary new];
     // An 8K picture is about 95 MB. Without a residency set the kernel wires source and target
     // again for every command buffer, which costs far more than the GPU work itself.
@@ -111,9 +135,8 @@ typedef struct {
         id<MTLResidencySet> set =
             [metal->device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
         if (set) {
-            [filterQueue addResidencySet:set];
+            [workQueue addResidencySet:set];
             [packQueue addResidencySet:set];
-            [predictQueue addResidencySet:set];
             residency = set;
         }
     }
@@ -127,10 +150,11 @@ typedef struct {
         [set commit];
         [set endResidency];
     }
-    free(jobs);
-    if (predictEncoding) {
-        pthread_mutex_destroy(&predictLock);
-        pthread_cond_destroy(&predictIdle);
+    free(waiting.predictions);
+    free(waiting.filters);
+    if (encoding) {
+        pthread_mutex_destroy(&lock);
+        pthread_cond_destroy(&idle);
     }
 }
 
@@ -220,115 +244,38 @@ static void releasePicture(Dav1dPicture *p, void *cookie) {
     return 0;
 }
 
-// MARK: Deblocking, called from dav1d worker threads through the patch
+// MARK: Work from dav1d's threads, through the patch
 
-int av1_metal_can_filter(const Dav1dPicAllocator *allocator, const Dav1dPicture *p) {
-    // The callback identifies our allocator, so the cookie is known to be a MetalBackend.
-    if (allocator->alloc_picture_callback != allocatePicture) return 0;
-    MetalBackend *backend = (__bridge MetalBackend *)allocator->cookie;
-    return backend->mode != AV1DeblockCPU && p->allocator_data;
+// In samples from the start of the picture's memory.
+static unsigned planeOffset(const Dav1dPicture *p, int plane) {
+    return (unsigned)(((uint8_t *)p->data[plane] - (uint8_t *)p->data[0]) >> (p->p.bpc > 8));
 }
 
-int av1_metal_filter(void *cookie, const Dav1dPicture *p, const void *masks, int maskStep,
-                     const void *levels, int levelStep, const void *limits, int sby, int h4,
-                     const void *chromaLevels) {
-    MetalBackend *backend = (__bridge MetalBackend *)cookie;
-    @autoreleasepool {
-        if (atomic_load(&backend->failedFlag)) return 0;
-        if (backend->mode == AV1DeblockAlternate && (atomic_fetch_add(&backend->declineNext, 1) & 1))
-            return 0;
-        return [backend filter:p masks:masks maskStep:maskStep levels:levels levelStep:levelStep
-                        limits:limits row:sby blockRows:h4 chromaLevels:chromaLevels];
-    }
+// Room for one more element.
+static void *grow(void *array, int count, int *capacity, size_t size) {
+    if (count < *capacity) return array;
+    *capacity = MAX(64, 2 * *capacity);
+    array = reallocf(array, *capacity * size);
+    if (!array) abort();
+    return array;
 }
-
-- (BOOL)filter:(const Dav1dPicture *)p masks:(const void *)masks maskStep:(int)maskStep
-        levels:(const uint8_t *)levels levelStep:(int)levelStep limits:(const void *)limits
-           row:(int)sby blockRows:(int)h4 chromaLevels:(const uint8_t *)chromaLevels {
-    id<MTLBuffer> pixels = (__bridge id<MTLBuffer>)p->allocator_data;
-    if (pixels.contents != p->data[0]) return NO;
-
-    // Scratch layout: masks, then 33 rows of luma levels, then 17 rows of chroma levels. Both
-    // level maps start one row early unless this is the first superblock row.
-    enum { lumaRows = 33, chromaRows = 17 };
-    const int above = sby > 0, chromaBlockRows = chromaLevels ? (h4 + 1) / 2 : 0;
-    const NSUInteger rowBytes = 4 * (NSUInteger)levelStep;
-    const NSUInteger maskBytes = maskStep * (p->p.w / 128), levelStart = (maskBytes + 255) & ~255;
-    const NSUInteger needed = levelStart + rowBytes * (lumaRows + chromaRows);
-    id<MTLBuffer> scratch = nil;
-    @synchronized(freeScratch) {
-        scratch = freeScratch.lastObject;
-        if (scratch) [freeScratch removeLastObject];
-    }
-    if (scratch.length < needed) {
-        id<MTLBuffer> old = scratch;
-        scratch = [metal->device newBufferWithLength:needed options:MTLResourceStorageModeShared];
-        if (@available(macOS 15.0, *)) {
-            if (scratch) [self keepResident:scratch dropping:old ? @[ old ] : nil];
-        }
-    }
-    id<MTLCommandBuffer> commands = scratch ? [filterQueue commandBuffer] : nil;
-    id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
-    if (!encoder) return NO;
-
-    uint8_t *bytes = scratch.contents;
-    memcpy(bytes, masks, maskBytes);
-    memcpy(bytes + levelStart, levels - above * rowBytes, rowBytes * (above + h4));
-    if (chromaLevels)
-        memcpy(bytes + levelStart + rowBytes * lumaRows, chromaLevels - above * rowBytes,
-               rowBytes * (above + chromaBlockRows));
-
-    struct DeblockArgs args = {
-        .maskWords = maskStep / 4,
-        .levelStride = levelStep,
-        .superblockRow = sby,
-        .lumaStride = (unsigned)(p->stride[0] / 2),
-        .rowsAbove = above,
-        .blockRows = h4,
-        .halfWidth = p->p.w / 2,
-        .chromaLevels = levelStep * lumaRows,
-        .chromaStride = (unsigned)(p->stride[1] / 2),
-        .planeOffset = {(unsigned)((uint16_t *)p->data[1] - (uint16_t *)p->data[0]),
-                        (unsigned)((uint16_t *)p->data[2] - (uint16_t *)p->data[0])},
-    };
-    [encoder setComputePipelineState:metal->deblock];
-    [encoder setBuffer:pixels offset:0 atIndex:0];
-    [encoder setBuffer:scratch offset:0 atIndex:1];
-    [encoder setBuffer:scratch offset:levelStart atIndex:2];
-    [encoder setBytes:limits length:128 atIndex:3];
-    for (int across = 0; across < 2; across++) {
-        args.horizontalEdges = across;
-        [encoder setBytes:&args length:sizeof(args) atIndex:4];
-        [encoder dispatchThreads:MTLSizeMake(p->p.w, h4 + chromaBlockRows, 1)
-            threadsPerThreadgroup:MTLSizeMake(64, 2, 1)];
-        if (!across) [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    }
-    [encoder endEncoding];
-    [commands commit];
-    [commands waitUntilCompleted];
-    @synchronized(freeScratch) {
-        [freeScratch addObject:scratch];
-    }
-    if (commands.status != MTLCommandBufferStatusCompleted) {
-        os_log_error(gpuLog(), "Deblocking failed: %{public}@", commands.error.localizedDescription);
-        atomic_store(&failedFlag, 1); // The picture is damaged. The player reopens without Metal.
-    }
-    atomic_fetch_add(&rows, 1);
-    return YES;
-}
-
-// MARK: Motion compensation, called from dav1d worker threads through the patch
 
 int av1_metal_owns(const Dav1dPicAllocator *allocator) {
     return allocator->alloc_picture_callback == allocatePicture;
+}
+
+void av1_metal_drain(void *cookie) {
+    MetalBackend *backend = (__bridge MetalBackend *)cookie;
+    pthread_mutex_lock(&backend->lock);
+    while (backend->unfinishedRows) pthread_cond_wait(&backend->idle, &backend->lock);
+    pthread_mutex_unlock(&backend->lock);
 }
 
 int av1_metal_can_predict(const Dav1dPicAllocator *allocator) {
     if (!av1_metal_owns(allocator)) return 0;
     MetalBackend *backend = (__bridge MetalBackend *)allocator->cookie;
     // Prediction reads references through raw addresses, which needs the residency set.
-    return backend->mode != AV1DeblockCPU && backend->metal->predict[0] && backend->metal->predict[1] &&
-           backend->metal->predict[2] && backend->residency &&
+    return backend->mode != AV1DeblockCPU && backend->metal->predicts && backend->residency &&
            !atomic_load(&backend->failedFlag);
 }
 
@@ -336,44 +283,212 @@ void av1_metal_predict(void *cookie, const struct PredictFrame *frame, void *con
     [(__bridge MetalBackend *)cookie predict:frame context:context row:row];
 }
 
-void av1_metal_drain(void *cookie) {
-    MetalBackend *backend = (__bridge MetalBackend *)cookie;
-    pthread_mutex_lock(&backend->predictLock);
-    while (backend->unfinishedJobs) pthread_cond_wait(&backend->predictIdle, &backend->predictLock);
-    pthread_mutex_unlock(&backend->predictLock);
-}
-
 - (void)predict:(const struct PredictFrame *)frame context:(void *)context row:(struct PredictRow *)row {
     const Dav1dPicture *p = frame->current;
-    PredictJob job = {.target = (__bridge id<MTLBuffer>)p->allocator_data, .row = row, .context = context};
+    const bool deep = p->p.bpc > 8;
+    PredictJob job = {.target = (__bridge id<MTLBuffer>)p->allocator_data, .row = row, .context = context, .deep = deep};
     for (int i = 0; i < 7; i++)
         job.pictures.references[i] = ((__bridge id<MTLBuffer>)frame->references[i]->allocator_data).gpuAddress;
     for (int c = 0; c < 2; c++) {
-        job.pictures.stride[c] = (uint32_t)(p->stride[c] / 2);
+        job.pictures.stride[c] = (uint32_t)(p->stride[c] >> deep);
         job.pictures.width[c] = (p->p.w + c) >> c;
         job.pictures.height[c] = (p->p.h + c) >> c;
     }
     for (int i = 0; i < 3; i++)
-        job.pictures.planeOffset[i] = (uint32_t)((uint16_t *)p->data[i] - (uint16_t *)p->data[0]);
+        job.pictures.planeOffset[i] = planeOffset(p, i);
 
-    pthread_mutex_lock(&predictLock);
-    if (jobCount == jobCapacity) {
-        jobCapacity = jobCapacity ? jobCapacity * 2 : 64;
-        jobs = reallocf(jobs, jobCapacity * sizeof(*jobs));
-        if (!jobs) abort();
-    }
-    jobs[jobCount++] = job;
-    unfinishedJobs++;
+    pthread_mutex_lock(&lock);
+    waiting.predictions = grow(waiting.predictions, waiting.predictionCount, &waiting.predictionCapacity, sizeof(job));
+    waiting.predictions[waiting.predictionCount++] = job;
+    unfinishedRows++;
     [self scheduleEncoding];
-    pthread_mutex_unlock(&predictLock);
+    pthread_mutex_unlock(&lock);
 }
 
-// With predictLock held.
+int av1_metal_can_filter(const Dav1dPicAllocator *allocator) {
+    return av1_metal_owns(allocator) && ((__bridge MetalBackend *)allocator->cookie)->mode != AV1DeblockCPU;
+}
+
+// Collects the edges to filter, by size so that neighboring threads do the same work. `masks` holds
+// one dav1d Av1Filter per 128 samples: filter_y[direction][32 positions][3 sizes], one bit per 4
+// samples along the edge, then filter_uv[direction][32 positions][2 sizes][2 halves of 8 bits].
+static uint32_t *collectEdges(uint32_t *out, const uint8_t *masks, int maskStep, int areas,
+                              const uint8_t (*levels)[4], const uint8_t (*chromaLevels)[4], int levelStep,
+                              int across, bool top, int first, int end) {
+    const ptrdiff_t before = across ? -levelStep : -1;
+    for (int size = 2; size >= 0; size--) {
+        const uint32_t rows = (end < 32 ? 1u << end : 0) - 1;
+        for (int area = 0; area < areas; area++) {
+            const uint32_t(*mask)[3] = (const uint32_t(*)[3])(masks + area * maskStep) + across * 32;
+            for (int k = across ? first : 0; k < (across ? end : 32); k++) {
+                if (across ? top && !k : !area && !k) continue; // The picture border.
+                uint32_t bits = mask[k][size];
+                for (int larger = size + 1; larger < 3; larger++) bits &= ~mask[k][larger];
+                if (!across) bits = (bits & rows) >> first;
+                for (; bits; bits &= bits - 1) {
+                    const int along = __builtin_ctz(bits);
+                    const int x = area * 32 + (across ? along : k), y = across ? k - first : along;
+                    const uint8_t(*const at)[4] = levels + (ptrdiff_t)y * levelStep + x;
+                    const int level = at[0][across] ? at[0][across] : at[before][across];
+                    if (level) *out++ = DEBLOCK_EDGE(x, y, level, 0, size);
+                }
+            }
+        }
+    }
+    if (!chromaLevels) return out;
+    first /= 2;
+    end = (end + 1) / 2;
+    for (int size = 1; size >= 0; size--) {
+        for (int area = 0; area < areas; area++) {
+            const uint16_t(*mask)[2][2] =
+                (const uint16_t(*)[2][2])(masks + area * maskStep + 2 * 32 * 3 * 4) + across * 32;
+            for (int k = across ? first : 0; k < (across ? end : 16); k++) {
+                if (across ? top && !k : !area && !k) continue;
+                uint32_t bits = mask[k][size][0] | (uint32_t)mask[k][size][1] << 8;
+                if (!size) bits &= ~(mask[k][1][0] | (uint32_t)mask[k][1][1] << 8);
+                if (!across) bits = (bits & ((1u << end) - 1)) >> first;
+                for (; bits; bits &= bits - 1) {
+                    const int along = __builtin_ctz(bits);
+                    const int x = area * 16 + (across ? along : k), y = across ? k - first : along;
+                    const uint8_t(*const at)[4] = chromaLevels + (ptrdiff_t)y * levelStep + x;
+                    for (int plane = 1; plane < 3; plane++) {
+                        const int level = at[0][plane + 1] ? at[0][plane + 1] : at[before][plane + 1];
+                        if (level) *out++ = DEBLOCK_EDGE(x, y, level, plane, size);
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+int av1_metal_filter(void *cookie, void *context, atomic_int *state, const Dav1dPicture *p,
+                     const void *masks, int maskStep, const void *levels, const void *chromaLevels,
+                     int levelStep, const void *limits, int y, int first, int end) {
+    MetalBackend *backend = (__bridge MetalBackend *)cookie;
+    @autoreleasepool {
+        if (atomic_load(&backend->failedFlag)) return 0;
+        if (backend->mode == AV1DeblockAlternate && (atomic_fetch_add(&backend->declineNext, 1) & 1))
+            return 0;
+        const bool deep = p->p.bpc > 8;
+        const int areas = (p->p.w + 127) / 128;
+        id<MTLBuffer> buffer = [backend edgeBuffer:edgeStart + 2 * sizeof(uint32_t) * areas * (32 * 32 + 2 * 16 * 16)];
+        if (!buffer) return 0;
+        FilterJob job = {
+            .target = (__bridge id<MTLBuffer>)p->allocator_data,
+            .edges = (__bridge_retained void *)buffer,
+            .args = {.lumaStride = (unsigned)(p->stride[0] >> deep),
+                     .chromaStride = (unsigned)(p->stride[1] >> deep),
+                     .planeOffset = {planeOffset(p, 1), planeOffset(p, 2)},
+                     .firstRow = y},
+            .deep = deep,
+            .state = state,
+            .context = context,
+        };
+        memcpy(buffer.contents, limits, 128);
+        uint32_t *next = (uint32_t *)((uint8_t *)buffer.contents + edgeStart);
+        for (int across = 0; across < 2; across++) {
+            uint32_t *const from = next;
+            next = collectEdges(next, masks, maskStep, areas, levels, chromaLevels, levelStep, across, !y, first, end);
+            job.count[across] = next - from;
+        }
+        [backend filter:job];
+        return 1;
+    }
+}
+
+- (void)filter:(FilterJob)job {
+    pthread_mutex_lock(&lock);
+    waiting.filters = grow(waiting.filters, waiting.filterCount, &waiting.filterCapacity, sizeof(job));
+    waiting.filters[waiting.filterCount++] = job;
+    unfinishedRows++;
+    [self scheduleEncoding];
+    pthread_mutex_unlock(&lock);
+}
+
+- (id<MTLBuffer>)edgeBuffer:(size_t)length {
+    @synchronized(freeEdges) {
+        id<MTLBuffer> buffer = freeEdges.lastObject;
+        if (buffer) [freeEdges removeLastObject];
+        if (buffer.length >= length) return buffer;
+    }
+    return [metal->device newBufferWithLength:length options:MTLResourceStorageModeShared];
+}
+
+// With the lock held.
 - (void)scheduleEncoding {
-    enum { maxBatches = 3 }; // on the GPU at once
-    if (encodingScheduled || !jobCount || predictBatches >= maxBatches) return;
+    const BOOL unhurried = self.unhurried;
+    const int maxBatches = unhurried ? 1 : 3; // on the GPU at once
+    // Horizontal edges need the vertical ones of the row above. Those are in the same batch or in
+    // an earlier one, which therefore has to be finished.
+    const bool filters = waiting.filterCount && !filtersRunning;
+    if (encodingScheduled || runningBatches >= maxBatches || !(waiting.predictionCount || filters)) return;
     encodingScheduled = true;
-    dispatch_async(predictEncoding, ^{ [self encodePredictions]; });
+    const dispatch_block_t encode = ^{ [self encodeWaitingRows]; };
+    if (unhurried) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_USEC), encoding, encode);
+    else dispatch_async(encoding, encode);
+}
+
+- (void)encodeWaitingRows {
+    @autoreleasepool {
+        pthread_mutex_lock(&lock);
+        encodingScheduled = false;
+        Batch batch = waiting;
+        if (filtersRunning) { // Keep those.
+            batch.filters = NULL;
+            batch.filterCount = 0;
+            waiting.predictions = NULL;
+            waiting.predictionCount = waiting.predictionCapacity = 0;
+        } else {
+            waiting = (Batch){0};
+        }
+        if (batch.filterCount) filtersRunning = true;
+        runningBatches++;
+        pthread_mutex_unlock(&lock);
+
+        id<MTLCommandBuffer> commands = [workQueue commandBuffer];
+        id<MTLComputeCommandEncoder> encoder =
+            [commands computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        long long blocks = 0;
+        id<MTLBuffer> work = encoder ? [self encodePredictions:&batch with:encoder blocks:&blocks] : nil;
+        if (encoder) [self encodeFilters:&batch with:encoder];
+        [encoder endEncoding];
+        if (!work) {
+            os_log_error(gpuLog(), "No memory for GPU work");
+            [self finish:batch work:nil succeeded:NO];
+            return;
+        }
+        [commands addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+          const BOOL ok = finished.status == MTLCommandBufferStatusCompleted;
+          if (!ok) os_log_error(gpuLog(), "Decoding failed: %{public}@", finished.error.localizedDescription);
+          atomic_fetch_add(&self->predicted, blocks);
+          atomic_fetch_add(&self->rows, batch.filterCount);
+          [self finish:batch work:work succeeded:ok];
+        }];
+        [commands commit];
+    }
+}
+
+- (void)encodeFilters:(const Batch *)batch with:(id<MTLComputeCommandEncoder>)encoder {
+    if (!batch->filterCount) return;
+    for (unsigned across = 0; across < 2; across++) {
+        // All vertical edges come before all horizontal ones, across the whole picture.
+        if (across) [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        for (int i = 0; i < batch->filterCount; i++) {
+            const FilterJob *job = &batch->filters[i];
+            if (!job->count[across]) continue;
+            struct DeblockArgs args = job->args;
+            args.across = across;
+            id<MTLBuffer> edges = (__bridge id<MTLBuffer>)job->edges;
+            [encoder setComputePipelineState:metal->deblock[job->deep]];
+            [encoder setBuffer:job->target offset:0 atIndex:0];
+            [encoder setBuffer:edges offset:edgeStart + (across ? job->count[0] * sizeof(uint32_t) : 0) atIndex:1];
+            [encoder setBuffer:edges offset:0 atIndex:2];
+            [encoder setBytes:&args length:sizeof(args) atIndex:3];
+            [encoder dispatchThreads:MTLSizeMake(4 * job->count[across], 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }
+    }
 }
 
 enum { predictKernels = 3 };
@@ -391,73 +506,53 @@ static void addUnits(const struct PredictOp *op, uint32_t index, struct PredictU
     next[kernelFor(op)] = unit;
 }
 
-- (void)encodePredictions {
-    @autoreleasepool {
-        pthread_mutex_lock(&predictLock);
-        encodingScheduled = false;
-        const int count = jobCount;
-        PredictJob *batch = malloc(count * sizeof(*batch));
-        if (!batch) abort();
-        memcpy(batch, jobs, count * sizeof(*batch));
-        jobCount = 0;
-        predictBatches++;
-        pthread_mutex_unlock(&predictLock);
-
-        size_t total = 0, units[predictKernels] = {0};
-        for (int i = 0; i < count; i++) {
-            const struct PredictRow *row = batch[i].row;
-            total += row->count;
-            for (int k = 0; k < row->count; k++) units[kernelFor(&row->ops[k])] += unitCount(&row->ops[k]);
-        }
-        // One buffer: all ops, then the units of each kernel.
-        const size_t unitStart = total * sizeof(struct PredictOp);
-        id<MTLBuffer> work = [self workBuffer:unitStart + (units[0] + units[1] + units[2]) * sizeof(struct PredictUnit)];
-        id<MTLCommandBuffer> commands = [predictQueue commandBuffer];
-        id<MTLComputeCommandEncoder> encoder =
-            work ? [commands computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] : nil;
-        if (!encoder) {
-            [self finishBatch:batch count:count work:work succeeded:NO];
-            return;
-        }
-        [encoder setBuffer:work offset:0 atIndex:1];
-        struct PredictOp *ops = work.contents;
-        struct PredictUnit *next[predictKernels];
-        next[0] = (void *)((uint8_t *)work.contents + unitStart);
-        next[1] = next[0] + units[0];
-        next[2] = next[1] + units[1];
-        uint32_t opCount = 0;
-        for (int i = 0; i < count; i++) {
-            bool seen = false;
-            for (int k = 0; k < i && !seen; k++) seen = batch[k].target == batch[i].target;
-            if (seen) continue;
-            // All rows of this picture, in one dispatch per kernel.
-            struct PredictUnit *first[predictKernels];
-            memcpy(first, next, sizeof(first));
-            for (int k = i; k < count; k++) {
-                if (batch[k].target != batch[i].target) continue;
-                const struct PredictRow *row = batch[k].row;
-                memcpy(ops + opCount, row->ops, row->count * sizeof(*ops));
-                for (int n = 0; n < row->count; n++) addUnits(&row->ops[n], opCount++, next);
-            }
-            [encoder setBuffer:batch[i].target offset:0 atIndex:0];
-            [encoder setBytes:&batch[i].pictures length:sizeof(batch[i].pictures) atIndex:2];
-            for (int kernel = 0; kernel < predictKernels; kernel++) {
-                const size_t n = next[kernel] - first[kernel];
-                if (!n) continue;
-                [encoder setComputePipelineState:metal->predict[kernel]];
-                [encoder setBuffer:work offset:(uint8_t *)first[kernel] - (uint8_t *)work.contents atIndex:3];
-                [encoder dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(4 * (kernel ? 24 : 16), 1, 1)];
-            }
-        }
-        [encoder endEncoding];
-        [commands addCompletedHandler:^(id<MTLCommandBuffer> finished) {
-          const BOOL ok = finished.status == MTLCommandBufferStatusCompleted;
-          atomic_fetch_add(&self->predicted, total);
-          if (!ok) os_log_error(gpuLog(), "Prediction failed: %{public}@", finished.error.localizedDescription);
-          [self finishBatch:batch count:count work:work succeeded:ok];
-        }];
-        [commands commit];
+// Returns the buffer the commands read from, or nil without memory.
+- (nullable id<MTLBuffer>)encodePredictions:(const Batch *)all with:(id<MTLComputeCommandEncoder>)encoder
+                                     blocks:(long long *)blocks {
+    const PredictJob *batch = all->predictions;
+    const int count = all->predictionCount;
+    size_t total = 0, units[predictKernels] = {0};
+    for (int i = 0; i < count; i++) {
+        const struct PredictRow *row = batch[i].row;
+        total += row->count;
+        for (int k = 0; k < row->count; k++) units[kernelFor(&row->ops[k])] += unitCount(&row->ops[k]);
     }
+    *blocks = total;
+    // One buffer: all ops, then the units of each kernel.
+    const size_t unitStart = total * sizeof(struct PredictOp);
+    id<MTLBuffer> work = [self workBuffer:unitStart + (units[0] + units[1] + units[2]) * sizeof(struct PredictUnit)];
+    if (!work) return nil;
+    [encoder setBuffer:work offset:0 atIndex:1];
+    struct PredictOp *ops = work.contents;
+    struct PredictUnit *next[predictKernels];
+    next[0] = (void *)((uint8_t *)work.contents + unitStart);
+    next[1] = next[0] + units[0];
+    next[2] = next[1] + units[1];
+    uint32_t opCount = 0;
+    for (int i = 0; i < count; i++) {
+        bool seen = false;
+        for (int k = 0; k < i && !seen; k++) seen = batch[k].target == batch[i].target;
+        if (seen) continue;
+        // All rows of this picture, in one dispatch per kernel.
+        struct PredictUnit *first[predictKernels];
+        memcpy(first, next, sizeof(first));
+        for (int k = i; k < count; k++) {
+            if (batch[k].target != batch[i].target) continue;
+            const struct PredictRow *row = batch[k].row;
+            memcpy(ops + opCount, row->ops, row->count * sizeof(*ops));
+            for (int n = 0; n < row->count; n++) addUnits(&row->ops[n], opCount++, next);
+        }
+        [encoder setBuffer:batch[i].target offset:0 atIndex:0];
+        [encoder setBytes:&batch[i].pictures length:sizeof(batch[i].pictures) atIndex:2];
+        for (int kernel = 0; kernel < predictKernels; kernel++) {
+            const size_t n = next[kernel] - first[kernel];
+            if (!n) continue;
+            [encoder setComputePipelineState:metal->predict[batch[i].deep][kernel]];
+            [encoder setBuffer:work offset:(uint8_t *)first[kernel] - (uint8_t *)work.contents atIndex:3];
+            [encoder dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(4 * (kernel ? 24 : 16), 1, 1)];
+        }
+    }
+    return work;
 }
 
 - (id<MTLBuffer>)workBuffer:(size_t)length {
@@ -473,48 +568,57 @@ static void addUnits(const struct PredictOp *op, uint32_t index, struct PredictU
     return [metal->device newBufferWithLength:MAX(length * 3 / 2, 1 << 18) options:MTLResourceStorageModeShared];
 }
 
-- (void)finishBatch:(PredictJob *)batch count:(int)count work:(id<MTLBuffer>)work succeeded:(BOOL)ok {
-    if (!ok) atomic_store(&failedFlag, 1); // The player reopens without Metal.
+- (void)finish:(Batch)batch work:(id<MTLBuffer>)work succeeded:(BOOL)ok {
+    if (!ok) atomic_store(&failedFlag, 1); // The picture is damaged. The player reopens without Metal.
     if (work) {
         @synchronized(freeWork) {
             [freeWork addObject:work];
         }
     }
-    void **contexts = malloc(count * sizeof(*contexts));
-    struct PredictRow **finished = malloc(count * sizeof(*finished));
-    if (!contexts || !finished) abort();
-    for (int i = 0; i < count; i++) {
-        contexts[i] = batch[i].context;
-        finished[i] = batch[i].row;
+    const int count = batch.predictionCount + batch.filterCount;
+    void **contexts = malloc(count * sizeof(*contexts)); // of rows that something waits for
+    if (!contexts) abort();
+    int awaited = 0;
+    for (int i = 0; i < batch.predictionCount; i++) {
+        const PredictJob *job = &batch.predictions[i];
+        if (av1_prediction_done(job->context, job->row)) contexts[awaited++] = job->context;
     }
-    av1_predictions_done(contexts, finished, count);
+    for (int i = 0; i < batch.filterCount; i++) {
+        const FilterJob *job = &batch.filters[i];
+        id<MTLBuffer> edges = (__bridge_transfer id<MTLBuffer>)job->edges;
+        @synchronized(freeEdges) {
+            [freeEdges addObject:edges];
+        }
+        if (av1_filter_done(job->context, job->state)) contexts[awaited++] = job->context;
+    }
+    free(batch.predictions);
+    free(batch.filters);
     // Send the next batch before waking dav1d, so the GPU does not run dry.
-    pthread_mutex_lock(&predictLock);
-    predictBatches--;
+    pthread_mutex_lock(&lock);
+    runningBatches--;
+    if (batch.filterCount) filtersRunning = false;
     [self scheduleEncoding];
-    pthread_mutex_unlock(&predictLock);
-    free(finished);
-    free(batch);
-    dispatch_async(predictWaking, ^{
-      av1_predictions_wake(contexts, count);
+    pthread_mutex_unlock(&lock);
+    dispatch_async(waking, ^{
+      if (awaited) av1_rows_wake(contexts, awaited);
       free(contexts);
-      pthread_mutex_lock(&self->predictLock);
-      self->unfinishedJobs -= count;
-      if (!self->unfinishedJobs) pthread_cond_broadcast(&self->predictIdle);
-      pthread_mutex_unlock(&self->predictLock);
+      pthread_mutex_lock(&self->lock);
+      self->unfinishedRows -= count;
+      if (!self->unfinishedRows) pthread_cond_broadcast(&self->idle);
+      pthread_mutex_unlock(&self->lock);
     });
 }
 
 // MARK: Packing
 
-- (nullable id<MTLTexture>)textureFor:(IOSurfaceRef)surface plane:(int)plane width:(int)w height:(int)h {
+- (nullable id<MTLTexture>)textureFor:(IOSurfaceRef)surface plane:(int)plane {
     NSNumber *key = @((uint64_t)IOSurfaceGetID(surface) << 1 | plane);
     id<MTLTexture> texture = targets[key];
     if (texture) return texture;
     MTLTextureDescriptor *d = [MTLTextureDescriptor
         texture2DDescriptorWithPixelFormat:plane ? MTLPixelFormatRG16Unorm : MTLPixelFormatR16Unorm
-                                     width:w >> plane
-                                    height:h >> plane
+                                     width:IOSurfaceGetWidthOfPlane(surface, plane)
+                                    height:IOSurfaceGetHeightOfPlane(surface, plane)
                                  mipmapped:NO];
     d.usage = MTLTextureUsageShaderWrite;
     d.storageMode = MTLStorageModeShared;
@@ -534,20 +638,21 @@ static void addUnits(const struct PredictOp *op, uint32_t index, struct PredictU
     const int w = p->p.w, h = p->p.h;
     IOSurfaceRef surface = CVPixelBufferGetIOSurface(target);
     if (w % 2 || h % 2 || p->p.bpc != 10 || !surface || packing) return NO;
-    id<MTLTexture> luma = [self textureFor:surface plane:0 width:w height:h];
-    id<MTLTexture> chroma = [self textureFor:surface plane:1 width:w height:h];
+    const bool half = CVPixelBufferGetWidth(target) < (size_t)w;
+    id<MTLTexture> luma = [self textureFor:surface plane:0];
+    id<MTLTexture> chroma = [self textureFor:surface plane:1];
     id<MTLCommandBuffer> commands = [packQueue commandBuffer];
     id<MTLComputeCommandEncoder> encoder = luma && chroma ? [commands computeCommandEncoder] : nil;
     if (!encoder) return NO;
     const uint32_t args[] = {(uint32_t)(p->stride[0] / 2), (uint32_t)(p->stride[1] / 2),
-                             (uint32_t)((uint16_t *)p->data[1] - (uint16_t *)p->data[0]),
-                             (uint32_t)((uint16_t *)p->data[2] - (uint16_t *)p->data[0])};
-    [encoder setComputePipelineState:metal->pack];
+                             planeOffset(p, 1), planeOffset(p, 2),
+                             (uint32_t)w, (uint32_t)h, p->seq_hdr->chr == DAV1D_CHR_COLOCATED};
+    [encoder setComputePipelineState:half ? metal->packHalf : metal->pack];
     [encoder setBuffer:(__bridge id<MTLBuffer>)p->allocator_data offset:0 atIndex:0];
     [encoder setBytes:args length:sizeof(args) atIndex:1];
     [encoder setTexture:luma atIndex:0];
     [encoder setTexture:chroma atIndex:1];
-    [encoder dispatchThreads:MTLSizeMake(w / 2, h / 2, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+    [encoder dispatchThreads:MTLSizeMake(chroma.width, chroma.height, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
     [encoder endEncoding];
     [commands commit];
     packing = commands;

@@ -47,6 +47,14 @@ AV1Result av1_send(AV1Decoder *decoder, CMBlockBufferRef data, int64_t pts);
 // Call until it stops returning AV1ResultFrame. With drain, also returns delayed frames.
 AV1Result av1_receive(AV1Decoder *decoder, bool drain, int64_t *pts);
 
+// While frames are ready well before they are due, let work for the GPU pile up a little. Fewer and
+// larger batches run at a lower clock.
+void av1_set_unhurried(AV1Decoder *decoder, bool unhurried);
+
+// Produce pictures of half the width and height, for screens that cannot show more. Applies from
+// the next av1_copy_frame. Pictures with an odd size or a clean aperture keep their full size.
+void av1_set_half_size(AV1Decoder *decoder, bool half);
+
 // Turn the frame from av1_receive into a displayable buffer. GPU packing may still be running:
 // call av1_finish_frame before showing it. Only one frame can be in flight.
 CVPixelBufferRef av1_copy_frame(AV1Decoder *decoder) CF_RETURNS_RETAINED;

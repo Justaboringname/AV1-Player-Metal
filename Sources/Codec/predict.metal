@@ -2,12 +2,23 @@
 using namespace metal;
 #include "PredictOp.h"
 
-// AV1 translational inter prediction for 10-bit video, bit-exact with dav1d's put_8tap, prep_8tap,
-// avg and w_avg. Every intermediate value is an integer below 2^24, so 32-bit float arithmetic is
-// exact. A thread computes four neighboring samples; a threadgroup computes one PredictUnit.
+// AV1 translational inter prediction for 8-bit and 10-bit video, bit-exact with dav1d's put_8tap,
+// prep_8tap, avg and w_avg, which keep 4 fractional bits at either depth. Every intermediate value is
+// an integer below 2^24, so 32-bit float arithmetic is exact. A thread computes four neighboring
+// samples; a threadgroup computes one PredictUnit.
 
-struct PredictPictures {
-    device const ushort *references[7];
+template <typename Sample> struct Depth;
+template <> struct Depth<uchar> {
+    typedef packed_uchar4 Four;
+    static constant constexpr float highest = 255;
+};
+template <> struct Depth<ushort> {
+    typedef packed_ushort4 Four;
+    static constant constexpr float highest = 1023;
+};
+
+template <typename Sample> struct PredictPictures {
+    device const Sample *references[7];
     uint stride[2]; // luma, chroma
     uint planeOffset[3];
     int width[2], height[2];
@@ -107,24 +118,23 @@ static float4 filter_row(float4 a, float4 b, float4 c, constant Taps &t) {
                        float4(b.zw, c.xy) * t.b.z + float4(b.w, c.xyz) * t.b.w;
     return floor((sum + 2.0f) * 0.25f);
 }
-static float4 load(device const ushort *p) {
-    return float4(ushort4(*reinterpret_cast<device const packed_ushort4 *>(p)));
+template <typename Sample> static float4 load(device const Sample *p) {
+    return float4(vec<Sample, 4>(*reinterpret_cast<device const typename Depth<Sample>::Four *>(p)));
 }
-static float4 filter_row(device const ushort *p, constant Taps &t) {
+template <typename Sample> static float4 filter_row(device const Sample *p, constant Taps &t) {
     return filter_row(load(p), load(p + 4), load(p + 8), t);
 }
 
 // Rounds to samples. Inputs have 4 fractional bits; `first` may still carry more when it is alone.
-static ushort4 finish(const PredictOp op, float4 first, float4 second) {
-    float4 value;
-    if (!(op.flags & PREDICT_COMPOUND)) value = floor((first + 8.0f) * (1.0f / 16));
-    else if (op.weight == 8) value = floor((first + second + 16.0f) * (1.0f / 32));
-    else value = floor((first * op.weight + second * (16 - op.weight) + 128.0f) * (1.0f / 256));
-    return ushort4(clamp(value, 0.0f, 1023.0f));
+static float4 finish(const PredictOp op, float4 first, float4 second) {
+    if (!(op.flags & PREDICT_COMPOUND)) return floor((first + 8.0f) * (1.0f / 16));
+    if (op.weight == 8) return floor((first + second + 16.0f) * (1.0f / 32));
+    return floor((first * op.weight + second * (16 - op.weight) + 128.0f) * (1.0f / 256));
 }
-static void store(device ushort *p, ushort4 value, int width) {
+template <typename Sample> static void store(device Sample *p, float4 result, int width) {
+    const vec<Sample, 4> value = vec<Sample, 4>(clamp(result, 0.0f, Depth<Sample>::highest));
     if (width > 2) {
-        *reinterpret_cast<device packed_ushort4 *>(p) = value;
+        *reinterpret_cast<device typename Depth<Sample>::Four *>(p) = value;
     } else {
         p[0] = value.x;
         p[1] = value.y;
@@ -132,9 +142,10 @@ static void store(device ushort *p, ushort4 value, int width) {
 }
 
 // Whole-sample vertical motion: no second pass.
-kernel void predict_rows(device ushort *target [[buffer(0)]],
+template <typename Sample>
+kernel void predict_rows(device Sample *target [[buffer(0)]],
                          device const PredictOp *ops [[buffer(1)]],
-                         constant PredictPictures &pictures [[buffer(2)]],
+                         constant PredictPictures<Sample> &pictures [[buffer(2)]],
                          device const PredictUnit *units [[buffer(3)]],
                          uint index [[threadgroup_position_in_grid]],
                          uint thread_index [[thread_index_in_threadgroup]]) {
@@ -157,7 +168,7 @@ static float4 filter_column(threadgroup const float4 (*line)[4], int x, constant
     return line[0][x] * t.a.x + line[1][x] * t.a.y + line[2][x] * t.a.z + line[3][x] * t.a.w +
            line[4][x] * t.b.x + line[5][x] * t.b.y + line[6][x] * t.b.z + line[7][x] * t.b.w;
 }
-static ushort4 filter_columns(const PredictOp op, threadgroup const float4 (*middle)[24][4], int x, int y) {
+static float4 filter_columns(const PredictOp op, threadgroup const float4 (*middle)[24][4], int x, int y) {
     const float4 first = filter_column(&middle[0][y], x, filters[op.tapsY[0]]) * (1.0f / 64);
     // A single prediction is rounded only once, in finish(). dav1d does the same.
     if (!(op.flags & PREDICT_COMPOUND)) return finish(op, first, 0);
@@ -166,9 +177,10 @@ static ushort4 filter_columns(const PredictOp op, threadgroup const float4 (*mid
 }
 
 // Both filters: 23 rows go through threadgroup memory.
-kernel void predict_both(device ushort *target [[buffer(0)]],
+template <typename Sample>
+kernel void predict_both(device Sample *target [[buffer(0)]],
                          device const PredictOp *ops [[buffer(1)]],
-                         constant PredictPictures &pictures [[buffer(2)]],
+                         constant PredictPictures<Sample> &pictures [[buffer(2)]],
                          device const PredictUnit *units [[buffer(3)]],
                          uint index [[threadgroup_position_in_grid]],
                          uint thread_index [[thread_index_in_threadgroup]]) {
@@ -189,9 +201,10 @@ kernel void predict_both(device ushort *target [[buffer(0)]],
 }
 
 // The same near picture borders, where references repeat their outermost samples.
-kernel void predict_edge(device ushort *target [[buffer(0)]],
+template <typename Sample>
+kernel void predict_edge(device Sample *target [[buffer(0)]],
                          device const PredictOp *ops [[buffer(1)]],
-                         constant PredictPictures &pictures [[buffer(2)]],
+                         constant PredictPictures<Sample> &pictures [[buffer(2)]],
                          device const PredictUnit *units [[buffer(3)]],
                          uint index [[threadgroup_position_in_grid]],
                          uint thread_index [[thread_index_in_threadgroup]]) {
@@ -205,7 +218,7 @@ kernel void predict_edge(device ushort *target [[buffer(0)]],
     if (x < width && y < height + 7) {
         const int lastX = pictures.width[chroma] - 1, lastY = pictures.height[chroma] - 1;
         for (int i = 0; i < (op.flags & PREDICT_COMPOUND ? 2 : 1); i++) {
-            device const ushort *line = pictures.references[op.reference[i]] + pictures.planeOffset[op.plane] +
+            device const Sample *line = pictures.references[op.reference[i]] + pictures.planeOffset[op.plane] +
                                         clamp(op.y[i] + corner.y + y - 3, 0, lastY) * int(stride);
             float4 samples[3];
             for (int k = 0; k < 12; k++)
@@ -217,3 +230,10 @@ kernel void predict_edge(device ushort *target [[buffer(0)]],
     if (x < width && y < height)
         store(target + op.target + (corner.y + y) * stride + corner.x + x, filter_columns(op, middle, column, y), width);
 }
+
+#define BOTH_DEPTHS(NAME)                                                                          \
+    template [[host_name(#NAME "_8")]] kernel decltype(NAME<uchar>) NAME<uchar>;                   \
+    template [[host_name(#NAME "_10")]] kernel decltype(NAME<ushort>) NAME<ushort>;
+BOTH_DEPTHS(predict_rows)
+BOTH_DEPTHS(predict_both)
+BOTH_DEPTHS(predict_edge)

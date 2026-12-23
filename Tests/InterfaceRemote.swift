@@ -6,6 +6,7 @@ import AppKit
 extension Delegate {
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.accessory)
+    VideoSurface.ignoresOcclusion = true
     for window in NSApp.windows where window.canBecomeKey {
       window.level = NSWindow.Level(Int(CGWindowLevelForKey(.desktopWindow)) - 1)
       window.collectionBehavior = [.stationary, .ignoresCycle, .canJoinAllSpaces]

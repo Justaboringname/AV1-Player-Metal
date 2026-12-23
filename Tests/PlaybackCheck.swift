@@ -3,7 +3,7 @@ import AppKit
 
 // Drives the real engine, muted, in a window behind the desktop picture, and checks what the user
 // would notice. Nothing appears on screen.
-// usage: PlaybackCheck CLIP [--soak SECONDS] [--speed RATE]
+// usage: PlaybackCheck CLIP [--soak SECONDS] [--speed RATE] [--width POINTS]
 
 @MainActor
 final class Check: NSObject, NSApplicationDelegate {
@@ -48,6 +48,8 @@ final class Check: NSObject, NSApplicationDelegate {
   }
 
   func run() async throws {
+    VideoSurface.ignoresOcclusion = true
+    SoftwareEngine.restDelay = 0.1
     let arguments = CommandLine.arguments
     func value(_ name: String) -> Double? {
       arguments.firstIndex(of: name).flatMap { Double(arguments[$0 + 1]) }
@@ -55,7 +57,8 @@ final class Check: NSObject, NSApplicationDelegate {
     engine = try await AssetSource.engine(for: URL(fileURLWithPath: arguments[1]))
     engine.onFailure = { [weak self] in self?.finish("FAIL engine: \($0)", 1) }
     engine.isMuted = true
-    window = NSWindow(contentRect: NSRect(x: 20, y: 90, width: 480, height: 270), styleMask: [.borderless], backing: .buffered, defer: false)
+    let width = value("--width") ?? 480
+    window = NSWindow(contentRect: NSRect(x: 20, y: 90, width: width, height: width * 9 / 16), styleMask: [.borderless], backing: .buffered, defer: false)
     window.contentView = engine.view
     window.ignoresMouseEvents = true
     window.level = NSWindow.Level(Int(CGWindowLevelForKey(.desktopWindow)) - 1)
@@ -140,6 +143,18 @@ final class Check: NSObject, NSApplicationDelegate {
     await pause(1)
     expect(abs(engine.currentTime - moving - 1) < 0.15, "plays on after seeking")
 
+    if let surface = engine.view as? VideoSurface, engine is SoftwareEngine {
+      engine.seek(to: 0.5, .exact)
+      _ = await wait(15) { !self.engine.isBuffering && self.engine.currentTime > 0.6 }
+      surface.onVisibility?(false)
+      await pause(0.6)
+      let shown = engine.statistics.shown, time = engine.currentTime
+      await pause(0.5)
+      expect(engine.statistics.shown == shown && engine.currentTime > time + 0.4, "out of sight only the sound goes on")
+      surface.onVisibility?(true)
+      waited = await wait(5) { self.engine.statistics.shown > shown + 10 }
+      expect(engine.statistics.shown > shown + 10, String(format: "the picture is back after %.2f s", waited))
+    }
     engine.seek(to: 0.5, .exact)  // Room for the next part in short clips.
     _ = await wait(15) { !self.engine.isBuffering && self.engine.currentTime > 0.6 }
     engine.rate = 2

@@ -5,7 +5,7 @@ import AppKit
 /// the audio device, or the host clock for silent files.
 @MainActor
 final class SoftwareEngine: PlaybackEngine {
-  let view: NSView
+  var view: NSView { surface }
   let duration: Double
   private(set) var wantsPlay = false
   private(set) var isBuffering = true
@@ -13,6 +13,7 @@ final class SoftwareEngine: PlaybackEngine {
   var onChange: (() -> Void)?
   var onFailure: ((String) -> Void)?
 
+  private let surface: VideoSurface
   private let source: MediaSource
   private let layer = AVSampleBufferDisplayLayer()
   private let clock = AVSampleBufferRenderSynchronizer()
@@ -25,13 +26,17 @@ final class SoftwareEngine: PlaybackEngine {
   private var videoReady = false
   private var audioReady = false
   private var rebuffers = 0
+  private var halfSize = false
+  private var resting = false  // nobody can see the picture: only sound goes on
+  private var restTask: Task<Void, Never>?
+  static var restDelay = 3.0
   private var endObserver: Any?
   private var observers: [NSObjectProtocol] = []
 
   init(source: MediaSource) {
     self.source = source
     duration = source.duration
-    view = VideoSurface(layer, transform: source.video.transform)
+    surface = VideoSurface(layer, transform: source.video.transform)
     clock.delaysRateChangeUntilHasSufficientMediaData = false
     let renderer = layer.sampleBufferRenderer
     clock.addRenderer(renderer)
@@ -39,6 +44,9 @@ final class SoftwareEngine: PlaybackEngine {
       [weak self] generation, event in
       DispatchQueue.main.async { self?.handle(event, generation) }
     }
+    surface.onResize = { [weak self] in self?.chooseSize() }
+    surface.onVisibility = { [weak self] in self?.visibilityChanged($0) }
+    chooseSize()
     if source.hasAudio {
       let audio = AudioFeeder(source: source) { [weak self] generation in
         DispatchQueue.main.async {
@@ -78,6 +86,7 @@ final class SoftwareEngine: PlaybackEngine {
     endObserver = nil
     observers.forEach(NotificationCenter.default.removeObserver)
     observers = []
+    restTask?.cancel()
     wake.hold(false)
     onChange = nil
     onFailure = nil
@@ -113,7 +122,31 @@ final class SoftwareEngine: PlaybackEngine {
   }
   var gravity: AVLayerVideoGravity {
     get { layer.videoGravity }
-    set { layer.videoGravity = newValue }
+    set {
+      layer.videoGravity = newValue
+      chooseSize()
+    }
+  }
+
+  /// An 8K picture takes 93 MB, and a 4K screen shows a quarter of it. Where half the width and
+  /// height is enough, the decoder scales the picture instead of the window server.
+  private func chooseSize() {
+    let video = source.video, pixels = surface.pixelSize
+    let shape = video.attachments[kCVImageBufferPixelAspectRatioKey as String] as? [String: Double]
+    let stretch = shape.map {
+      ($0[kCVImageBufferPixelAspectRatioHorizontalSpacingKey as String] ?? 1)
+        / max($0[kCVImageBufferPixelAspectRatioVerticalSpacingKey as String] ?? 1, 1e-6)
+    }
+    let shown = CGSize(width: video.size.width * (stretch ?? 1), height: video.size.height)
+    guard shown.width > 0, shown.height > 0 else { return }
+    let across = pixels.width / shown.width, down = pixels.height / shown.height
+    let scale = layer.videoGravity == .resizeAspectFill ? max(across, down) : min(across, down)
+    let half = shown.width * scale <= video.size.width / 2 + 1 && scale <= 0.5 + 1 / video.size.height
+    guard half != halfSize else { return }
+    halfSize = half
+    self.video.setHalfSize(half)
+    // Playback changes over within the frames already queued. A still picture has to be made again.
+    if !half, clockValid, clock.rate == 0, !hasEnded { begin(at: currentTime) }
   }
   var statistics: PlaybackStatistics {
     var result = video.statistics
@@ -158,9 +191,34 @@ final class SoftwareEngine: PlaybackEngine {
     return target - before < next - target ? before : next
   }
 
+  // MARK: Out of sight
+
+  /// Decoding is by far the most expensive part, so it stops while the window cannot be seen.
+  private func visibilityChanged(_ visible: Bool) {
+    restTask?.cancel()
+    if visible {
+      if resting { resume() }
+      return
+    }
+    restTask = Task { [weak self] in
+      try? await Task.sleep(for: .seconds(Self.restDelay))
+      guard let self, !Task.isCancelled, clockValid, clock.rate > 0, !resting else { return }
+      resting = true
+      video.rest()
+      wake.hold(false)  // The display may sleep. Core Audio keeps the Mac awake for the sound.
+    }
+  }
+  /// The clock kept running. The picture joins it at the nearest place that can be reached quickly.
+  private func resume() {
+    resting = false
+    wake.hold(wantsPlay && keepsAwake)
+    video.start(generation, at: Microseconds(seconds: landing(for: min(currentTime, max(0, duration - 0.05)), .quick)))
+  }
+
   // MARK: Clock
 
   private func begin(at time: Double) {
+    resting = false
     generation += 1
     position = time
     clockValid = false

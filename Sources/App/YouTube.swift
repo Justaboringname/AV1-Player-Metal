@@ -39,7 +39,7 @@ enum YouTube {
     return find("yt-dlp").map { ($0, []) }
   }
   static var isReady: Bool { tool != nil && find("ffmpeg") != nil }
-  private static func find(_ name: String) -> URL? {
+  static func find(_ name: String) -> URL? {
     searchPath.split(separator: ":").map { URL(fileURLWithPath: "\($0)/\(name)") }
       .first { FileManager.default.isExecutableFile(atPath: $0.path) }
   }
@@ -81,9 +81,6 @@ enum YouTube {
       "--print", "before_dl:@I %(.{title,channel,duration})j",
       "--print", "after_move:@F %(filepath)s", "--no-simulate", page(id).absoluteString,
     ]
-  }
-  static func preview(_ id: String, to folder: URL) -> [String] {
-    base(folder) + ["-f", small, "-S", "res:720,+fps", "-o", "preview.%(ext)s", page(id).absoluteString]
   }
 
   /// Title, channel and poster from YouTube's public addresses, without yt-dlp.
