@@ -48,13 +48,16 @@ GPU prediction and deblocking apply to 8-bit and 10-bit 4:2:0, with results bit-
 
 The player does only the work that can be seen. When half the width and height is all the screen can show, as with 8K on a 4K display, pictures are scaled while they are packed. A covered window stops decoding and keeps the sound. The library shows 720p copies, which `ffmpeg` makes in the background for films that came without one.
 
-One 7680 × 4050, 59.94 fps HLG film, 206 seconds, on an M1 Pro with 16 GB:
+One 7680 × 4050, 59.94 fps HLG film on an M1 Pro with 16 GB, scaled for a 4K display:
 
-| | Version 1.3 | Version 2.0 |
+| | Version 1.3 | Version 2.1 |
 | --- | --- | --- |
-| CPU | about 6.3 cores | about 3.5 cores |
-| Memory | about 6.5 GB | about 2.9 GB |
-| Frames dropped by the system renderer | 46 in the first 82 s | 0 in the whole film |
+| Whole Mac, 11.6 W when idle | 42.5 W | 30.4 W |
+| CPU | 6.0 cores | 2.9 cores |
+| Memory | 6.7 GB | 2.0 GB |
+| Memory after closing the film | | 0.1 GB |
+
+The windows were hidden during these measurements, so the cost of putting pictures on the screen is not included. 8-bit 4K60 needs about 22 W in either version: there the GPU saves the CPU about as much as it uses itself.
 
 ## Test
 
