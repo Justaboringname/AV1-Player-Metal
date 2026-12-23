@@ -22,6 +22,7 @@ final class DownloadCenter {
   private(set) var jobs: [Job] = []
   private let library: LibraryStore
   private var running: (id: String, task: Task<Void, Never>)?
+  private var ending: [String: Task<Void, Never>] = [:]  // cancelled, by film
   private var artwork: Task<Void, Never>?
 
   init(library: LibraryStore) {
@@ -53,8 +54,10 @@ final class DownloadCenter {
   func cancel(_ id: String) {
     if running?.id == id {
       running?.task.cancel()
+      ending[id] = running?.task
       running = nil
     }
+    useSafariLogin.remove(id)
     jobs.removeAll { $0.id == id }
     discard(id)
     next()
@@ -96,8 +99,12 @@ final class DownloadCenter {
   private func next() {
     guard running == nil, let job = jobs.first(where: { $0.state == .waiting }) else { return }
     change(job.id) { $0.state = .reading }
+    let previous = ending.removeValue(forKey: job.id)
     let task = Task {
       do {
+        // The same film was cancelled a moment ago. That task still deletes the login, which both share.
+        await previous?.value
+        try Task.checkCancellation()
         try await download(job)
         useSafariLogin.remove(job.id)
         jobs.removeAll { $0.id == job.id }
@@ -164,12 +171,15 @@ final class DownloadCenter {
     film.page = YouTube.page(id)
     film.videoFile = file.lastPathComponent
     try await MediaFacts.read(file).apply(to: &film)
+    try Task.checkCancellation()  // cancel() has deleted the file.
     try? FileManager.default.removeItem(at: folder.appending(path: "job.json"))
     library.add(film)
     announce(film)
   }
 
-  private func announce(_ film: Film) {
+  /// Replaced by the tests, which must not send notifications.
+  var announce: (Film) -> Void = DownloadCenter.notify
+  private static func notify(_ film: Film) {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
     process.arguments = [

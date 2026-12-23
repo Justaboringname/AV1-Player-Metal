@@ -21,4 +21,14 @@ expect("https://notyoutube.com/watch?v=dQw4w9WgXcQ", nil)
 expect("file:///watch?v=dQw4w9WgXcQ", nil)
 expect("--exec=rm", nil)
 expect("", nil)
+
+// What stands in brackets at the end of a file name: a video ID, or a tag that is just as long.
+for (text, wanted) in [
+  ("dQw4w9WgXcQ", true), ("aqz-KE-bpKQ", true), ("h-dwiz7_8iY", true), ("0aEgFTk7B9o", true), ("JxVKiHxWIAg", true),
+  ("Official-MV", false), ("Fancam-4K60", false), ("Music-Video", false), ("Lyric_Video", false), ("WEBDL-1080p", false),
+  ("Performance", false), ("20241224-04", false), ("Show-S01E03", false), ("too-short", false),
+] where YouTube.isVideoID(Substring(text)) != wanted {
+  print("FAIL", text, wanted ? "is a video ID" : "is a tag")
+  exit(1)
+}
 print("PASS links")

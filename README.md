@@ -65,7 +65,7 @@ The windows were hidden during these measurements, so the cost of putting pictur
 zsh test.sh "/path/to/8k.mp4"
 ```
 
-The script compares every sample of CPU, GPU and mixed decoding, then checks pausing, seeking, speed changes and replaying. Tests are muted and show no window.
+The script tests the library and the downloads with stand-ins for yt-dlp, the Safari login, the network and the Trash, so your own library is never touched. Then it compares every sample of CPU, GPU and mixed decoding, and checks pausing, seeking, speed changes and replaying. Tests are muted and show no window.
 
 ## License
 

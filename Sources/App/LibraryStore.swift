@@ -75,12 +75,29 @@ final class LibraryStore {
       guard !known.contains(folder.lastPathComponent), let data = try? Data(contentsOf: record(folder.lastPathComponent)),
         let film = try? decoder.decode(Film.self, from: data), film.id == folder.lastPathComponent,
         FileManager.default.fileExists(atPath: video(film).path)
-      else { return nil }
+      else { return recovered ? rebuild(folder) : nil }
       return film
     }
     if !found.isEmpty { films = (films + found).sorted { $0.added > $1.added } }
     changed = Set(films.map(\.id).filter { !FileManager.default.fileExists(atPath: record($0).path) })
     if !found.isEmpty || !changed.isEmpty { save() }
+  }
+
+  /// Playing saves the index and the film's record together, so a power failure can damage both. The
+  /// title is lost then. YouTube has it for films from there, and completeArtwork() asks.
+  private func rebuild(_ folder: URL) -> Film? {
+    let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+    guard let video = files.first(where: { $0.deletingPathExtension().lastPathComponent == "video" }),
+      !files.contains(where: { $0.lastPathComponent == "job.json" })
+    else { return nil }
+    let id = folder.lastPathComponent, isVideoID = YouTube.isVideoID(id[...])
+    var film = Film(id: id, title: isVideoID ? id : "找回的视频", page: isVideoID ? YouTube.page(id) : nil)
+    film.added = (try? folder.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? film.added
+    film.videoFile = video.lastPathComponent
+    Task {
+      if let facts = try? await MediaFacts.read(video) { update(id) { facts.apply(to: &$0) } }
+    }
+    return film
   }
 
   private var index: URL { root.appending(path: "library.json") }
@@ -109,13 +126,17 @@ final class LibraryStore {
     changed.insert(id)
     save()
   }
+  /// Replaced by the tests, which have a Trash of their own.
+  var recycle: (URL, @escaping (Error?) -> Void) -> Void = { folder, done in
+    NSWorkspace.shared.recycle([folder]) { done($1) }
+  }
   /// To the Trash, so a wrong click costs nothing.
   func remove(_ film: Film) {
     guard FileManager.default.fileExists(atPath: folder(film.id).path) else {
       films.removeAll { $0.id == film.id }
       return save()
     }
-    NSWorkspace.shared.recycle([folder(film.id)]) { _, error in
+    recycle(folder(film.id)) { error in
       DispatchQueue.main.async {
         if let error {
           NSAlert(error: error).runModal()
@@ -155,23 +176,24 @@ final class LibraryStore {
     for file in files {
       let name = file.deletingPathExtension().lastPathComponent
       // Files saved by yt-dlp end in the YouTube video ID.
-      var match = name.firstMatch(of: /^(.*?)\s*\[([A-Za-z0-9_-]{11})\]$/)
-      if let tag = match?.2, tag.wholeMatch(of: /[A-Za-z]+-\d{3,4}p/) != nil { match = nil }  // [WEBDL-1080p]
-      let id = match.map { String($0.2) } ?? UUID().uuidString
-      if films.contains(where: { $0.id == id }) {
-        problems.append("\(name)：片库里已经有这个视频")
-        continue
-      }
-      if FileManager.default.fileExists(atPath: folder(id).appending(path: "job.json").path) {
-        problems.append("\(name)：正在下载同一个视频，请先取消下载")
-        continue
-      }
+      let match = name.firstMatch(of: /^(.*?)\s*\[([A-Za-z0-9_-]{11})\]$/)
       do {
-        var film = Film(id: id, title: match.map { String($0.1) } ?? name)
+        let facts = try await MediaFacts.read(file)
+        if let match, has(facts, title: match.1, tag: match.2) {
+          problems.append("\(name)：片库里已经有这个视频")
+          continue
+        }
+        var film = Film(id: UUID().uuidString, title: name)
+        if let match, YouTube.isVideoID(match.2), self.film(String(match.2)) == nil {
+          film = Film(id: String(match.2), title: String(match.1), page: YouTube.page(String(match.2)))
+        }
+        if FileManager.default.fileExists(atPath: folder(film.id).appending(path: "job.json").path) {
+          problems.append("\(name)：正在下载同一个视频，请先取消下载")
+          continue
+        }
         film.videoFile = "video." + file.pathExtension.lowercased()
-        if match != nil { film.page = YouTube.page(id) }
-        try await MediaFacts.read(file).apply(to: &film)
-        let target = folder(id).appending(path: film.videoFile)
+        facts.apply(to: &film)
+        let target = folder(film.id).appending(path: film.videoFile)
         try await Task.detached {
           let files = FileManager.default
           try files.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -183,6 +205,14 @@ final class LibraryStore {
       }
     }
     return problems
+  }
+  /// The same file, or another quality of the same video. Different films can share a tag, even at the
+  /// same length, so the tag counts only when YouTube has confirmed it or the titles agree.
+  private func has(_ facts: MediaFacts, title: Substring, tag: Substring) -> Bool {
+    films.contains {
+      $0.bytes == facts.bytes && $0.duration == facts.duration
+        || $0.id == tag && abs($0.duration - facts.duration) < 1 && (!$0.channel.isEmpty || $0.title == title)
+    }
   }
 }
 

@@ -21,6 +21,14 @@ enum YouTube {
     }
     return id?.wholeMatch(of: /[A-Za-z0-9_-]{11}/) == nil ? nil : id
   }
+  /// Tells a video ID from a tag of the same length, such as "Official-MV" or "Fancam-4K60". IDs are
+  /// 64-bit numbers, which leaves 16 possible last characters. Words and numbers joined by dashes are
+  /// a tag; one ID in 270 looks like that by chance.
+  static func isVideoID(_ text: Substring) -> Bool {
+    text.wholeMatch(of: /[A-Za-z0-9_-]{10}[AEIMQUYcgkosw048]/) != nil
+      && !text.split(whereSeparator: { $0 == "-" || $0 == "_" })
+        .allSatisfy { $0.wholeMatch(of: /\d*([A-Z]?[a-z]+|[A-Z]*)\d*/) != nil }
+  }
   static func page(_ id: String) -> URL { URL(string: "https://www.youtube.com/watch?v=\(id)")! }
 
   enum Quality: String, CaseIterable, Identifiable {
@@ -123,6 +131,9 @@ enum YouTube {
     process.standardOutput = output
     process.standardError = errors
     process.standardInput = FileHandle.nullDevice
+    // waitUntilExit() can miss the end of a process and then wait forever.
+    let ended = AsyncStream<Void>.makeStream()
+    process.terminationHandler = { _ in ended.continuation.finish() }
     try process.run()
     try await withTaskCancellationHandler {
       async let complaint = Task.detached { try? errors.fileHandleForReading.readToEnd() }.value
@@ -130,7 +141,7 @@ enum YouTube {
         if let parsed = parse(line) { event(parsed) }
       }
       let text = String(decoding: await complaint ?? Data(), as: UTF8.self)
-      process.waitUntilExit()
+      for await _ in ended.stream {}
       try Task.checkCancellation()
       guard process.terminationStatus == 0 else { throw MediaError(explain(text)) }
     } onCancel: {
