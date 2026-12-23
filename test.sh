@@ -1,9 +1,8 @@
 #!/bin/zsh
 # usage: zsh test.sh [CLIP]
 # Compares GPU and CPU decoding sample by sample and drives the playback engine. Tests run muted and
-# without visible windows. CLIP should be a 10-bit AV1 file with 128-pixel superblocks and a width
-# divisible by 128, such as 8K from YouTube: only those use every GPU path. Small clips for the other
-# cases are generated when ffmpeg with SVT-AV1 is installed.
+# without visible windows. CLIP should be a large AV1 file, such as 8K from YouTube. Small clips for
+# special cases are generated when ffmpeg with SVT-AV1 is installed.
 set -euo pipefail
 cd "${0:A:h}"
 [[ $# == 0 || -f "$1" ]] || { echo "No such file: $1" >&2; exit 2; }

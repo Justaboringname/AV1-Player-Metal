@@ -29,7 +29,8 @@ final class SoftwareEngine: PlaybackEngine {
   private var halfSize = false
   private var resting = false  // nobody can see the picture: only sound goes on
   private var restTask: Task<Void, Never>?
-  static var restDelay = 3.0
+  private var redrawTask: Task<Void, Never>?
+  static var restDelay = 10.0  // long enough for a look at another window
   private var endObserver: Any?
   private var observers: [NSObjectProtocol] = []
 
@@ -87,6 +88,7 @@ final class SoftwareEngine: PlaybackEngine {
     observers.forEach(NotificationCenter.default.removeObserver)
     observers = []
     restTask?.cancel()
+    redrawTask?.cancel()
     wake.hold(false)
     onChange = nil
     onFailure = nil
@@ -145,8 +147,15 @@ final class SoftwareEngine: PlaybackEngine {
     guard half != halfSize else { return }
     halfSize = half
     self.video.setHalfSize(half)
-    // Playback changes over within the frames already queued. A still picture has to be made again.
-    if !half, clockValid, clock.rate == 0, !hasEnded { begin(at: currentTime) }
+    // Playback changes over within the frames already queued. A still picture has to be decoded
+    // again. Wait a moment, because Play often follows and would have to wait for that.
+    redrawTask?.cancel()
+    guard !half else { return }
+    redrawTask = Task { [weak self] in
+      try? await Task.sleep(for: .seconds(1))
+      guard let self, !Task.isCancelled, clockValid, clock.rate == 0, !hasEnded else { return }
+      begin(at: currentTime)
+    }
   }
   var statistics: PlaybackStatistics {
     var result = video.statistics
@@ -174,14 +183,19 @@ final class SoftwareEngine: PlaybackEngine {
     onChange?()
   }
 
+  /// Seconds of film decoded per second, as measured on an M1 Pro. The GPU helps most at 8K.
+  private var decodingSpeed: Double {
+    let pixels = source.video.size.width * source.video.size.height
+    return (pixels > 20_000_000 ? 3.5e9 : 2e9) / (pixels * max(source.video.frameRate, 24))
+  }
+
   /// Every frame since the last keyframe has to be decoded first. When that would take more than
   /// half a second, use a keyframe near the requested time instead.
   private func landing(for target: Double, _ mode: SeekMode) -> Double {
     let wanted = Microseconds(seconds: target)
     guard mode != .exact, let before = source.keyframes.last(where: { $0 <= wanted })?.seconds else { return target }
     let next = source.keyframes.first { $0 > wanted }?.seconds
-    let pixels = source.video.size.width * source.video.size.height * max(source.video.frameRate, 24)
-    if (target - before) * pixels / 2.2e9 < 0.5 { return target }
+    if (target - before) / decodingSpeed < 0.5 { return target }
     if mode == .step {
       let here = currentTime
       if target > here && before <= here + 0.5 { return next ?? target }
@@ -208,11 +222,18 @@ final class SoftwareEngine: PlaybackEngine {
       wake.hold(false)  // The display may sleep. Core Audio keeps the Mac awake for the sound.
     }
   }
-  /// The clock kept running. The picture joins it at the nearest place that can be reached quickly.
+  /// The clock kept running, so the picture has to catch up with it from the last keyframe, or wait
+  /// for the next one if that comes sooner. The old picture stays until then.
   private func resume() {
     resting = false
     wake.hold(wantsPlay && keepsAwake)
-    video.start(generation, at: Microseconds(seconds: landing(for: min(currentTime, max(0, duration - 0.05)), .quick)))
+    let now = min(currentTime, max(0, duration - 0.05)), wanted = Microseconds(seconds: now)
+    guard clock.rate > 0 else { return video.start(generation, at: wanted) }
+    let before = source.keyframes.last { $0 <= wanted }?.seconds ?? 0
+    let next = source.keyframes.first { $0 > wanted }?.seconds ?? .infinity
+    let catchingUp = (now - before) / max(decodingSpeed / Double(rate) - 1, 0.1) + 0.15
+    let target = catchingUp < (next - now) / Double(rate) ? min(now + catchingUp * Double(rate), duration - 0.05) : next
+    video.start(generation, at: Microseconds(seconds: target), joinsClock: true)
   }
 
   // MARK: Clock

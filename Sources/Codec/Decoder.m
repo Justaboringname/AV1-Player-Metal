@@ -70,6 +70,7 @@ void av1_flush(AV1Decoder *d) {
     drop_pending(d);
     dav1d_flush(d->context);
     av1_set_reference_only(d->context, 0);
+    d->metal.unhurried = NO;
 }
 
 void av1_set_container_attachments(AV1Decoder *d, CFDictionaryRef attachments) {

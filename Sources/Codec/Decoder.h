@@ -48,7 +48,7 @@ AV1Result av1_send(AV1Decoder *decoder, CMBlockBufferRef data, int64_t pts);
 AV1Result av1_receive(AV1Decoder *decoder, bool drain, int64_t *pts);
 
 // While frames are ready well before they are due, let work for the GPU pile up a little. Fewer and
-// larger batches run at a lower clock.
+// larger batches run at a lower clock. av1_flush turns this off.
 void av1_set_unhurried(AV1Decoder *decoder, bool unhurried);
 
 // Produce pictures of half the width and height, for screens that cannot show more. Applies from

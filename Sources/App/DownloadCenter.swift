@@ -234,22 +234,48 @@ final class DownloadCenter {
     }
   }
 
-  /// Completes films that came from elsewhere, one at a time and after any download.
+  /// Completes films that came from elsewhere, one at a time. Previews wait while a film plays or
+  /// downloads, because both need the processor and the memory more.
   func completeArtwork() {
     guard artwork == nil else { return }
     artwork = Task {
       defer { artwork = nil }
-      while let film = library.films.first(where: { needsPoster($0) }) {
-        postersTried.insert(film.id)
-        await fetchArtwork(film.id)
-        if Task.isCancelled { return }
+      while !Task.isCancelled {
+        if let film = library.films.first(where: { needsPoster($0) }) {
+          postersTried.insert(film.id)
+          await fetchArtwork(film.id)
+        } else if let film = library.films.first(where: { needsPreview($0) }) {
+          if isBusy {
+            try? await Task.sleep(for: .seconds(5))
+          } else if await makePreview(film) {
+            previewsTried.insert(film.id)
+          }
+        } else {
+          return
+        }
       }
-      while let film = library.films.first(where: { needsPreview($0) }) {
-        previewsTried.insert(film.id)
-        while running != nil { try? await Task.sleep(for: .seconds(5)) }
-        if Task.isCancelled { return }
-        try? await PreviewMaker.make(from: library.video(film), to: library.previewFile(film.id))
+    }
+  }
+  /// Set by the app: a film is playing.
+  var isPlaying: () -> Bool = { false }
+  private var isBusy: Bool { running != nil || isPlaying() }
+
+  /// Returns false when it had to give way and should be tried again later.
+  private func makePreview(_ film: Film) async -> Bool {
+    let source = library.video(film), target = library.previewFile(film.id)
+    let work = Task { try await PreviewMaker.make(from: source, to: target) }
+    let watch = Task {
+      while !Task.isCancelled {
+        if isBusy || library.film(film.id) == nil { return work.cancel() }
+        try? await Task.sleep(for: .seconds(1))
       }
+    }
+    defer { watch.cancel() }
+    return await withTaskCancellationHandler {
+      if case .failure(let error) = await work.result { return !(error is CancellationError) }
+      return true
+    } onCancel: {
+      work.cancel()
     }
   }
   private var postersTried: Set<String> = []

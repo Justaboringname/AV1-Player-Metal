@@ -41,10 +41,12 @@ AVPlayer plays everything macOS can decode. Other AV1 takes this path:
 
 1. AVFoundation extracts the compressed samples. dav1d does entropy decoding, intra prediction and inverse transforms on the CPU.
 2. While each row is parsed, the [dav1d patch](Patches/dav1d-1.5.4.patch) records its translational inter prediction. Once the references are ready, [Metal](Sources/Codec/predict.metal) writes the result straight into the picture, and dav1d adds the residual.
-3. [In-loop deblocking](Sources/Codec/deblock.metal) and [P010 packing](Sources/Codec/pack.metal) run on the GPU as well.
+3. [In-loop deblocking](Sources/Codec/deblock.metal) and [P010 packing](Sources/Codec/pack.metal) run on the GPU as well. Rows from several frames share one command buffer, and no decoder thread waits for it.
 4. An `AVSampleBufferRenderSynchronizer` is the only clock. Sound and picture both follow it.
 
-GPU prediction and deblocking apply to 10-bit 4:2:0. Deblocking also needs 128-pixel superblocks and a width divisible by 128. The CPU handles the rest with bit-identical results. 8-bit and 10-bit 4:2:0 are supported; 4:4:4 and 12-bit are not.
+GPU prediction and deblocking apply to 8-bit and 10-bit 4:2:0, with results bit-identical to the CPU. 4:4:4 and 12-bit are not supported.
+
+The player does only the work that can be seen. When half the width and height is all the screen can show, as with 8K on a 4K display, pictures are scaled while they are packed. A covered window stops decoding and keeps the sound. The library shows 720p copies, which `ffmpeg` makes in the background for films that came without one.
 
 One 7680 × 4050, 59.94 fps HLG film, 206 seconds, on an M1 Pro with 16 GB:
 
@@ -53,8 +55,6 @@ One 7680 × 4050, 59.94 fps HLG film, 206 seconds, on an M1 Pro with 16 GB:
 | CPU | about 6.3 cores | about 3.5 cores |
 | Memory | about 6.5 GB | about 2.9 GB |
 | Frames dropped by the system renderer | 46 in the first 82 s | 0 in the whole film |
-
-8K at double speed is more than the decoder can do. The picture then jumps ahead to a later keyframe while the sound continues.
 
 ## Test
 

@@ -36,6 +36,7 @@ final class AppModel {
     library = LibraryStore()
     downloads = DownloadCenter(library: library)
     if library.recovered { say("片库索引损坏，已从各个文件夹里恢复") }
+    downloads.isPlaying = { [weak self] in self?.player != nil }
     NotificationCenter.default.addObserver(
       forName: NSWindow.didChangeOcclusionStateNotification, object: nil, queue: .main
     ) { note in

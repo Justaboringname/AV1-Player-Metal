@@ -42,10 +42,12 @@ meson 和 ninja 只在构建时使用。yt-dlp 和 ffmpeg 负责下载，没有�
 
 1. AVFoundation 拆出压缩数据。dav1d 用 CPU 做熵解码、帧内预测和逆变换。
 2. 解析每一行时，[dav1d 补丁](Patches/dav1d-1.5.4.patch)记录平移类的帧间预测。参考帧一就绪，[Metal](Sources/Codec/predict.metal) 就把结果直接写进画面，dav1d 再叠加残差。
-3. [环路去块滤波](Sources/Codec/deblock.metal)和 [P010 打包](Sources/Codec/pack.metal)也在 GPU 上完成。
+3. [环路去块滤波](Sources/Codec/deblock.metal)和 [P010 打包](Sources/Codec/pack.metal)也在 GPU 上完成。多帧的行合并在一次提交里，解码线程不用等它。
 4. `AVSampleBufferRenderSynchronizer` 是唯一的时钟，声音和画面都跟着它。
 
-GPU 预测和去块用于 10 位 4:2:0；去块另外要求 128 像素超级块、宽度能被 128 整除。其他情况由 CPU 完成，结果逐位相同。支持 8 位和 10 位 4:2:0，不支持 4:4:4 和 12 位。
+GPU 预测和去块用于 8 位和 10 位 4:2:0，结果与 CPU 逐位相同。不支持 4:4:4 和 12 位。
+
+看不见的工作一律不做。屏幕只能显示一半宽高时（例如在 4K 屏上看 8K），打包时就顺便缩小。窗口被挡住时停止解码，声音继续。片库里播放的是 720p 小预览；缺预览的片子由 `ffmpeg` 在后台生成。
 
 16 GB 的 M1 Pro 播放一条 7680 × 4050、59.94 fps、HLG 的片子，全长 206 秒：
 
@@ -54,8 +56,6 @@ GPU 预测和去块用于 10 位 4:2:0；去块另外要求 128 像素超级块�
 | CPU | 约 6.3 核 | 约 3.5 核 |
 | 内存 | 约 6.5 GB | 约 2.9 GB |
 | 系统渲染器丢帧 | 前 82 秒 46 帧 | 全片 0 帧 |
-
-8K 用 2 倍速时解码跟不上，画面会跳到后面的关键帧，声音不中断。
 
 ## 测试
 

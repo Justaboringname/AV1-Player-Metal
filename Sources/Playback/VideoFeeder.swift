@@ -17,6 +17,7 @@ final class VideoFeeder: @unchecked Sendable {
   private struct Request {
     let generation: Int
     let target: Microseconds
+    let joinsClock: Bool  // The clock is running: show the first picture when it is due, not at once.
   }
   private struct Superseded: Error {}
 
@@ -59,10 +60,10 @@ final class VideoFeeder: @unchecked Sendable {
 
   // MARK: Main thread
 
-  func start(_ generation: Int, at target: Microseconds) {
+  func start(_ generation: Int, at target: Microseconds, joinsClock: Bool = false) {
     condition.withLock {
       self.generation = generation
-      request = Request(generation: generation, target: target)
+      request = Request(generation: generation, target: target, joinsClock: joinsClock)
       condition.broadcast()
     }
   }
@@ -128,7 +129,8 @@ final class VideoFeeder: @unchecked Sendable {
   }
 
   private func check(_ request: Request) throws {
-    if condition.withLock({ closed || generation != request.generation }) { throw Superseded() }
+    // A new request may carry the same generation, after a rest.
+    if condition.withLock({ closed || self.request != nil || generation != request.generation }) { throw Superseded() }
   }
 
   private func play(_ request: Request) throws {
@@ -148,12 +150,14 @@ final class VideoFeeder: @unchecked Sendable {
     var reader = try source.videoPackets(from: target.seconds)
     var next = try reader.next()
     var showFrom = Microseconds.min
-    var announced = false, first = true, behind = false, damaged = 0
+    var announced = false, first = true, damaged = 0
+    var behind = false  // until the queue has filled up again
+    var late = false  // once since the last seek: this film leaves no time to spare
 
     func deliver() throws {
       guard let frame = try decoder.finishFrame() else { return }
       try waitForRoom(request, announced: &announced)
-      try autoreleasepool { try enqueue(frame, immediately: first) }
+      try autoreleasepool { try enqueue(frame, immediately: first && !request.joinsClock) }
       if first {
         first = false
         report(request.generation, .picture(frame.pts))
@@ -182,6 +186,9 @@ final class VideoFeeder: @unchecked Sendable {
           if pts < showFrom { continue }
           damaged = 0
           try deliver()
+          // The renderer usually has enough before our own limit is reached.
+          let plenty = !renderer.isReadyForMoreMediaData || ahead(request) * 4 >= capacity * 3
+          decoder.setUnhurried(plenty && announced && !late && timebase.rate <= 1)
           if let lag = lag(of: pts, request) {
             // At normal speed a hiccup is caught up by decoding. Above it there is no headroom for
             // that. Either way sound goes on, and a lost picture rejoins at a keyframe.
@@ -195,7 +202,7 @@ final class VideoFeeder: @unchecked Sendable {
               condition.withLock { counters.skips += 1 }
               break receiving
             }
-            if lag > 0 { behind = true }
+            if lag > 0 { (behind, late) = (true, true) }
             // Skip converting frames nobody will see, but never let the picture freeze.
             if lag > frameTime, let last = queued.last, (pts - last).seconds < 0.2 {
               condition.withLock { counters.dropped += 1 }
@@ -205,8 +212,6 @@ final class VideoFeeder: @unchecked Sendable {
           }
           decoder.setHalfSize(condition.withLock { halfSize })
           try decoder.startFrame(pts)
-          // The renderer usually has enough before our own limit is reached.
-          decoder.setUnhurried(announced && (!renderer.isReadyForMoreMediaData || ahead(request) * 4 >= capacity * 3))
           if first { try deliver() }
         case .damaged:
           // Frames that refer to a lost one fail too, until the next keyframe.
