@@ -5,8 +5,10 @@ import AppKit
 //   swift -e 'import Foundation; DistributedNotificationCenter.default().postNotificationName(.init("av1.remote"), object: "play", deliverImmediately: true)'
 extension Delegate {
   func applicationDidFinishLaunching(_ notification: Notification) {
+    setvbuf(stdout, nil, _IOLBF, 0)
     NSApp.setActivationPolicy(.accessory)
     VideoSurface.ignoresOcclusion = true
+    AppModel.shared.downloads.announce = { print("announced \($0.title)") }  // Not a real notification.
     for window in NSApp.windows where window.canBecomeKey {
       window.level = NSWindow.Level(Int(CGWindowLevelForKey(.desktopWindow)) - 1)
       window.collectionBehavior = [.stationary, .ignoresCycle, .canJoinAllSpaces]
@@ -47,9 +49,20 @@ extension Delegate {
           with: type, location: .zero, modifierFlags: code > 122 ? [.function, .numericPad] : [], timestamp: ProcessInfo.processInfo.systemUptime,
           windowNumber: window.windowNumber, context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)!)
       }
+    case "quit": NSApp.terminate(nil)
+    case "shot":
+      // The window server has the finished picture even though the window is hidden. A process may read its
+      // own windows without the screen recording permission. The SDK no longer declares the function.
+      typealias Capture = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+      guard let window = NSApp.windows.first(where: { $0.canBecomeKey }),
+        let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage"),
+        let image = unsafeBitCast(symbol, to: Capture.self)(.null, 1 << 3, UInt32(window.windowNumber), 1)?.takeRetainedValue()
+      else { return print("no picture") }
+      try? NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])?
+        .write(to: URL(fileURLWithPath: words[1]), options: .atomic)
     case "stats":
       let p = app.player
-      try? "\(p?.time ?? -1) playing \(p?.isPlaying ?? false) buffering \(p?.isBuffering ?? false) \(String(describing: p?.engine?.statistics)) selection \(app.selection ?? "-") volume \(p?.volume ?? -1) jobs \(app.downloads.jobs.map { "\($0.state) \($0.done)/\($0.total)" }) notice \(app.notice ?? "-")"
+      try? "\(p?.time ?? -1) playing \(p?.isPlaying ?? false) buffering \(p?.isBuffering ?? false) \(String(describing: p?.engine?.statistics)) selection \(app.selection ?? "-") volume \(p?.volume ?? -1) muted \(p?.engine?.isMuted ?? false) jobs \(app.downloads.jobs.map { "\($0.state) \($0.done)/\($0.total)" }) notice \(app.notice ?? "-") failure \(p?.failure ?? "-") films \(app.library.films.map(\.title))"
         .write(toFile: words[1], atomically: true, encoding: .utf8)
     default: break
     }

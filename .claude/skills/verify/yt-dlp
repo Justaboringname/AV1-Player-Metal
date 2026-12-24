@@ -1,0 +1,27 @@
+#!/bin/sh
+# Stands in for yt-dlp: a preview, then stage/film.mp4 in two halves, as YouTube.swift asks for it.
+# Stops half way while stage/hold exists. stage/refuse makes YouTube ask for a login.
+here=$(dirname "$0")
+folder= last=
+while [ $# -gt 0 ]; do
+    case $1 in -P) folder=$2; shift ;; esac
+    last=$1; shift
+done
+id=${last#*v=} film="$folder/part-2+3.mp4"
+have=$(stat -f %z "$film.part" 2>/dev/null || echo 0)
+size=$(stat -f %z "$here/film.mp4")
+echo "start $id from $have" >> "$here/calls"
+if [ -f "$here/refuse" ]; then
+    echo "ERROR: Sign in to confirm you're not a bot" >&2
+    exit 1
+fi
+echo "@I {\"title\": \"Title $id\", \"channel\": \"Channel\"}"
+[ -f "$folder/part-1.mp4" ] || cp "$here/film.mp4" "$folder/part-1.mp4"
+echo "@F $folder/part-1.mp4"
+if [ "$have" = 0 ]; then have=$((size / 2)); head -c "$have" "$here/film.mp4" > "$film.part"; fi
+echo "@P $have $size NA 1000"
+while [ -f "$here/hold" ]; do sleep 0.05; done
+tail -c +$((have + 1)) "$here/film.mp4" >> "$film.part"
+mv "$film.part" "$film"
+echo "end $id" >> "$here/calls"
+echo "@F $film"

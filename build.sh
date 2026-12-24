@@ -1,7 +1,8 @@
 #!/bin/zsh
 # usage: zsh build.sh [codec|remote]
 #   codec   stop after the decoder library, for the test scripts
-#   remote  include Tests/InterfaceRemote.swift, which lets a script drive the window
+#   remote  also build .build/AV1PlayerRemote, whose window is hidden and driven by scripts. See
+#           Tests/InterfaceRemote.swift and .claude/skills/verify
 set -euo pipefail
 cd "${0:A:h}"
 root="$PWD"
@@ -61,9 +62,11 @@ if xcrun --find actool >/dev/null 2>&1; then
         --minimum-deployment-target "$MACOSX_DEPLOYMENT_TARGET" --warnings --errors \
         --output-partial-info-plist "$build/icon.plist" >/dev/null
 fi
-extra=()
-[[ "${1:-}" == remote ]] && extra=(Tests/InterfaceRemote.swift)
-swiftc -target "$target" -O -parse-as-library -enable-bare-slash-regex -import-objc-header Sources/Codec/Decoder.h \
-    Sources/{Media,Playback,App}/*.swift "${extra[@]}" "${codec[@]}" \
-    -framework Metal -framework IOSurface -o "$build/AV1Player"
+app() {
+    swiftc -target "$target" -O -parse-as-library -enable-bare-slash-regex -import-objc-header Sources/Codec/Decoder.h \
+        Sources/{Media,Playback,App}/*.swift "${codec[@]}" -framework Metal -framework IOSurface "$@"
+}
+if [[ "${1:-}" == remote ]]; then app Tests/InterfaceRemote.swift -o "$build/AV1PlayerRemote" & fi
+app -o "$build/AV1Player"
+[[ "${1:-}" != remote ]] || wait $!
 python3 Scripts/bundle.py "$build"
