@@ -118,8 +118,13 @@ final class PlayerModel {
   func toggleMute() {
     withMutation(keyPath: \.volume) {
       guard let engine else { return }
-      if engine.volume == 0 { engine.volume = 0.5 }
-      engine.isMuted.toggle()
+      if engine.volume == 0 {
+        // Turned all the way down. The next film starts with what is saved, so save this too.
+        (engine.volume, engine.isMuted) = (0.5, false)
+        UserDefaults.standard.set(engine.volume, forKey: "volume")
+      } else {
+        engine.isMuted.toggle()
+      }
       UserDefaults.standard.set(engine.isMuted, forKey: "muted")
     }
   }

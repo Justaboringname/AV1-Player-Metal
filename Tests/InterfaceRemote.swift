@@ -29,6 +29,8 @@ extension Delegate {
     case "toggle": app.player?.togglePlay()
     case "seek": app.player?.seek(Double(words[1])!)
     case "skip": app.player?.skip(Double(words[1])!)
+    case "volume": app.player?.volume = Float(words[1])!
+    case "mute": app.player?.toggleMute()
     case "speed": app.player?.speed = Float(words[1])!
     case "download": app.download(words[1])
     case "cancel": app.downloads.cancel(words[1])

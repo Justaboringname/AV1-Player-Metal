@@ -32,7 +32,7 @@ struct LibraryCheck {
     }
     let tests = [
       ("tags", tags), ("repeats", repeats), ("interrupted", interrupted), ("late poster", latePoster), ("trash", trash), ("damage", damage), ("download", download),
-      ("many", many), ("cancel", cancel), ("cancel late", cancelLate), ("again", again), ("safari", safari), ("quit", quit),
+      ("many", many), ("cancel", cancel), ("cancel late", cancelLate), ("again", again), ("safari", safari), ("same link", sameLink), ("quit", quit),
     ]
     let chosen = CommandLine.arguments.dropFirst()
     for (name, test) in tests where chosen.isEmpty || chosen.contains(name) {
@@ -349,6 +349,24 @@ struct LibraryCheck {
     expect(calls(folder) == ["start \(first) from 0", "login yes", "end \(first)"], "yt-dlp: \(calls(folder))")
     expect(library.film(first) != nil && announced == [first], "the film did not arrive")
     expect(!files.fileExists(atPath: LoginHelper.file(first).path), "the login stays on the disk")
+  }
+
+  /// Pasting the link of a download that failed tries again. While it runs, nothing starts twice.
+  static func sameLink(_ folder: URL) async throws {
+    let library = LibraryStore(), downloads = center(library), link = "https://youtu.be/\(first)"
+    let refuse = folder.appending(path: "refuse")
+    try Data().write(to: refuse)
+    add(first, to: downloads)
+    if case .running = downloads.add(link, quality: .best) {} else { expect(false, "a running download was not recognized") }
+    await wait("the refusal") { if case .failed = downloads.jobs.first?.state { true } else { false } }
+    add(first, to: downloads)
+    await wait("the second try") { calls(folder).count == 4 }
+    await wait("the second refusal") { if case .failed = downloads.jobs.first?.state { true } else { false } }
+    try files.removeItem(at: refuse)
+    if case .started = downloads.add(link, quality: .hd) {} else { expect(false, "another quality did not start") }
+    expect(downloads.jobs.count == 1 && downloads.jobs.first?.quality == YouTube.Quality.hd.rawValue, "the new quality was ignored")
+    await wait("the film") { downloads.jobs.isEmpty }
+    expect(library.film(first) != nil && calls(folder).filter { $0.hasPrefix("start") }.count == 3, "yt-dlp: \(calls(folder))")
   }
 
   /// Safari's login is used only for the download it was asked for.

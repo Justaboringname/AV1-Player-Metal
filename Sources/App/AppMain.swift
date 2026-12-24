@@ -109,6 +109,10 @@ final class AppModel {
     case .started:
       if let id = YouTube.videoID(in: text) { select(id) }
       return true
+    case .running(let id):
+      select(id)
+      say("这个视频正在下载")
+      return true
     case .alreadyHere(let id):
       select(id)
       say("这个视频已经在片库里了")

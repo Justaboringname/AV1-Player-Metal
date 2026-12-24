@@ -41,10 +41,19 @@ final class DownloadCenter {
     completeArtwork()
   }
 
-  enum Answer { case started, alreadyHere(String), notYouTube }
+  enum Answer { case started, running(String), alreadyHere(String), notYouTube }
+  /// The link of a download that failed starts it again, in the quality asked for now.
   func add(_ text: String, quality: YouTube.Quality) -> Answer {
     guard let id = YouTube.videoID(in: text) else { return .notYouTube }
-    if library.film(id) != nil || jobs.contains(where: { $0.id == id }) { return .alreadyHere(id) }
+    if library.film(id) != nil { return .alreadyHere(id) }
+    if let job = jobs.first(where: { $0.id == id }) {
+      guard case .failed = job.state else { return .running(id) }
+      if job.quality == quality.rawValue {
+        retry(id)
+        return .started
+      }
+      cancel(id)
+    }
     let job = Job(id: id, quality: quality.rawValue)
     jobs.append(job)
     remember(job)
