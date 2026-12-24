@@ -31,7 +31,7 @@ struct LibraryCheck {
       return try await quitInTheMiddle(URL(fileURLWithPath: CommandLine.arguments[2]))
     }
     let tests = [
-      ("tags", tags), ("repeats", repeats), ("trash", trash), ("damage", damage), ("download", download),
+      ("tags", tags), ("repeats", repeats), ("interrupted", interrupted), ("late poster", latePoster), ("trash", trash), ("damage", damage), ("download", download),
       ("many", many), ("cancel", cancel), ("cancel late", cancelLate), ("again", again), ("safari", safari), ("quit", quit),
     ]
     let chosen = CommandLine.arguments.dropFirst()
@@ -109,6 +109,55 @@ struct LibraryCheck {
     try files.createDirectory(at: library.folder("aqz-KE-bpKQ"), withIntermediateDirectories: true)
     try Data().write(to: library.folder("aqz-KE-bpKQ").appending(path: "job.json"))
     expect(await library.bringIn([busy], move: false).first?.contains("正在下载") == true, "a running download was overwritten")
+  }
+
+  /// The app ended while a film was being copied in. Half of it lies in its folder and nothing describes it.
+  static func interrupted(_ folder: URL) async throws {
+    let library = LibraryStore(), id = "dQw4w9WgXcQ", bin = folder.appending(path: "Trash")
+    try files.createDirectory(at: bin, withIntermediateDirectories: true)
+    library.recycle = { item, done in
+      do {
+        try files.moveItem(at: item, to: bin.appending(path: item.lastPathComponent))
+        done(nil)
+      } catch { done(error) }
+    }
+    let film = try await clip(folder, "Song [\(id)]", seconds: 2), whole = try Data(contentsOf: film)
+    try files.createDirectory(at: library.folder(id), withIntermediateDirectories: true)
+    try whole.prefix(whole.count / 2).write(to: library.folder(id).appending(path: "video.mp4"))
+    let problems = await library.bringIn([film], move: false)
+    expect(problems.isEmpty, "the film can never come in again: \(problems)")
+    expect((try? Data(contentsOf: library.folder(id).appending(path: "video.mp4"))) == whole, "the film is not whole")
+    expect((try? Data(contentsOf: bin.appending(path: "video.mp4")))?.count == whole.count / 2, "the rest is not in the Trash")
+
+    // Twice at once: the second must not take the first for a rest.
+    let twin = try await clip(folder, "Twin [CloseUp-4KQ]", seconds: 2)
+    async let one = library.bringIn([twin], move: false)
+    async let two = library.bringIn([twin], move: false)
+    let answers = await one + two
+    expect(answers.count == 1, "twice at once: \(answers)")
+    expect(library.films.filter { $0.id == "CloseUp-4KQ" }.count == 1, "twice at once: not one film")
+    expect(files.contentsEqual(atPath: twin.path, andPath: library.folder("CloseUp-4KQ").appending(path: "video.mp4").path), "twice at once: the film is not whole")
+
+    // A folder with a record of its own is a film, even when the record cannot be read.
+    let other = "aqz-KE-bpKQ"
+    try files.createDirectory(at: library.folder(other), withIntermediateDirectories: true)
+    try whole.write(to: library.folder(other).appending(path: "video.mp4"))
+    try Data(count: 300).write(to: library.folder(other).appending(path: "film.json"))
+    let again = try await clip(folder, "Other [\(other)]", seconds: 1)
+    expect(await library.bringIn([again], move: false).count == 1, "a film with a damaged record was replaced")
+    expect((try? Data(contentsOf: library.folder(other).appending(path: "video.mp4"))) == whole, "a film with a damaged record is gone")
+  }
+
+  /// A poster that arrives after its film was deleted must not bring the folder back. "Put Back" would
+  /// find the place taken.
+  static func latePoster(_ folder: URL) async throws {
+    let library = LibraryStore(), id = "dQw4w9WgXcQ"
+    Offline.picture = Data(count: 6000)
+    defer { Offline.picture = nil }
+    expect(await YouTube.poster(id, to: library.poster(id)) == false, "a poster was saved for a film that is gone")
+    expect(!files.fileExists(atPath: library.folder(id).path), "the poster brought the folder back")
+    try files.createDirectory(at: library.folder(id), withIntermediateDirectories: true)
+    expect(await YouTube.poster(id, to: library.poster(id)), "a film that is there got no poster")
   }
 
   // MARK: The library on disk
@@ -481,13 +530,20 @@ enum LoginHelper {
   static func discard(_ id: String) { try? FileManager.default.removeItem(at: file(id)) }
 }
 
-/// Answers every request with "no connection", so that nothing reaches the network.
+/// Answers every request with "no connection", or with a picture, so that nothing reaches the network.
 final class Offline: URLProtocol {
   nonisolated(unsafe) static var asked = 0
+  nonisolated(unsafe) static var picture: Data?
   override class func canInit(with request: URLRequest) -> Bool { true }
   override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
   override func startLoading() {
     Self.asked += 1
+    if let picture = Self.picture {
+      client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocol(self, didLoad: picture)
+      client?.urlProtocolDidFinishLoading(self)
+      return
+    }
     client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
   }
   override func stopLoading() {}

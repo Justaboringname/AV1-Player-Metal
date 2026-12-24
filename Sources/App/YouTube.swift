@@ -110,7 +110,7 @@ enum YouTube {
       if let (data, response) = try? await URLSession.shared.data(from: address),
         (response as? HTTPURLResponse)?.statusCode == 200, data.count > 5000
       {
-        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // Without its folder, the film was deleted in the meantime.
         return (try? data.write(to: file, options: .atomic)) != nil
       }
     }

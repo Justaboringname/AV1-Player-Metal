@@ -45,6 +45,7 @@ final class LibraryStore {
   let root: URL
   private var saving = false
   private var changed: Set<String> = []  // films whose own record is out of date
+  private var arriving: Set<String> = []  // films that are being copied in
 
   init() {
     let override = ProcessInfo.processInfo.environment["AV1_LIBRARY_DIR"].map { URL(fileURLWithPath: $0) }
@@ -191,9 +192,15 @@ final class LibraryStore {
           problems.append("\(name)：正在下载同一个视频，请先取消下载")
           continue
         }
+        guard arriving.insert(film.id).inserted else {
+          problems.append("\(name)：正在加入同一个视频")
+          continue
+        }
+        defer { arriving.remove(film.id) }
         film.videoFile = "video." + file.pathExtension.lowercased()
         facts.apply(to: &film)
         let target = folder(film.id).appending(path: film.videoFile)
+        await clearRest(of: film.id)
         try await Task.detached {
           let files = FileManager.default
           try files.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -205,6 +212,15 @@ final class LibraryStore {
       }
     }
     return problems
+  }
+  /// When the app ends while it copies a film in, part of the film stays behind without a record. It
+  /// goes to the Trash, because it would refuse the same film from then on.
+  private func clearRest(of id: String) async {
+    let files = (try? FileManager.default.contentsOfDirectory(at: folder(id), includingPropertiesForKeys: nil)) ?? []
+    guard film(id) == nil, !files.contains(where: { $0.lastPathComponent == "film.json" }) else { return }
+    for file in files where file.deletingPathExtension().lastPathComponent == "video" {
+      await withCheckedContinuation { done in recycle(file) { _ in done.resume() } }
+    }
   }
   /// The same file, or another quality of the same video. Different films can share a tag, even at the
   /// same length, so the tag counts only when YouTube has confirmed it or the titles agree.
