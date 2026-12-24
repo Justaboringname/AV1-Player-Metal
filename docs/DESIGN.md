@@ -23,6 +23,7 @@ What the owner wants from this app, so that a change fits without asking again.
 
 ## Icon
 
-- The current one is "aurora cream": a movie ticket folded into a seat, cream on sky blue to pale violet. It is flat,
-  in Icon Composer format (`Assets/AppIcon.icon`), and follows light and dark mode.
+- The current one is "aurora cream": a movie ticket folded into a seat, cream on sky blue to pale violet, and on
+  near-black in dark mode, like the icons beside it in the Dock. It is flat, in Icon Composer format
+  (`Assets/AppIcon.icon`).
 - Rejected: glow, glass, neon and play triangles. They look machine-made. So do the earlier "AV1" lettering icons.
