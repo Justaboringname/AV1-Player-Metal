@@ -31,7 +31,7 @@ struct LibraryCheck {
       return try await quitInTheMiddle(URL(fileURLWithPath: CommandLine.arguments[2]))
     }
     let tests = [
-      ("tags", tags), ("repeats", repeats), ("interrupted", interrupted), ("late poster", latePoster), ("trash", trash), ("damage", damage), ("download", download),
+      ("tags", tags), ("repeats", repeats), ("interrupted", interrupted), ("late poster", latePoster), ("import and download", importAndDownload), ("trash", trash), ("damage", damage), ("download", download),
       ("many", many), ("cancel", cancel), ("cancel late", cancelLate), ("again", again), ("safari", safari), ("same link", sameLink), ("quit", quit),
     ]
     let chosen = CommandLine.arguments.dropFirst()
@@ -146,6 +146,30 @@ struct LibraryCheck {
     let again = try await clip(folder, "Other [\(other)]", seconds: 1)
     expect(await library.bringIn([again], move: false).count == 1, "a film with a damaged record was replaced")
     expect((try? Data(contentsOf: library.folder(other).appending(path: "video.mp4"))) == whole, "a film with a damaged record is gone")
+  }
+
+  /// While a film is being copied in, a download of it must not start. Cancelling that download would
+  /// delete the folder, and with "move" the original is gone already.
+  static func importAndDownload(_ folder: URL) async throws {
+    let library = LibraryStore(), downloads = center(library), bin = folder.appending(path: "Trash")
+    try files.createDirectory(at: bin, withIntermediateDirectories: true)
+    let film = try await clip(folder, "Song [\(first)]", seconds: 2), whole = try Data(contentsOf: film)
+    try files.createDirectory(at: library.folder(first), withIntermediateDirectories: true)
+    try whole.prefix(100).write(to: library.folder(first).appending(path: "video.mp4"))
+    var refused = false
+    library.recycle = { item, done in  // Called in the middle of the import.
+      do {
+        try files.moveItem(at: item, to: bin.appending(path: item.lastPathComponent))
+      } catch { expect(false, error.localizedDescription) }
+      if case .started = downloads.add("https://youtu.be/\(first)", quality: .best) {} else { refused = true }
+      done(nil)
+    }
+    let problems = await library.bringIn([film], move: true)
+    expect(refused, "a download started during the import")
+    downloads.cancel(first)
+    expect(problems.isEmpty && library.film(first) != nil, "the import failed: \(problems)")
+    expect((try? Data(contentsOf: library.folder(first).appending(path: "video.mp4"))) == whole, "the film is gone")
+    expect(calls(folder).isEmpty, "yt-dlp: \(calls(folder))")
   }
 
   /// A poster that arrives after its film was deleted must not bring the folder back. "Put Back" would

@@ -45,7 +45,7 @@ final class LibraryStore {
   let root: URL
   private var saving = false
   private var changed: Set<String> = []  // films whose own record is out of date
-  private var arriving: Set<String> = []  // films that are being copied in
+  private(set) var arriving: Set<String> = []  // films that are being copied in
 
   init() {
     let override = ProcessInfo.processInfo.environment["AV1_LIBRARY_DIR"].map { URL(fileURLWithPath: $0) }

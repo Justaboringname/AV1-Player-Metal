@@ -113,6 +113,9 @@ final class AppModel {
       select(id)
       say("这个视频正在下载")
       return true
+    case .arriving:
+      say("这个视频正在加入片库")
+      return true
     case .alreadyHere(let id):
       select(id)
       say("这个视频已经在片库里了")
