@@ -82,8 +82,9 @@ private struct Backdrop: View {
   @Environment(AppModel.self) private var app
   let id: String?  // a film or a running download
   @State private var preview: URL?
-  @State private var live: PlaybackEngine?  // the film itself, when it has no small copy
+  @State private var live: PlaybackEngine?  // the film itself, when it has no copy yet
   @State private var showing = false
+  @State private var playing: String?  // what preview or live belongs to
 
   var body: some View {
     ZStack {
@@ -91,8 +92,9 @@ private struct Backdrop: View {
       if let id {
         Poster(id: id, pixels: 2560, symbol: false).id(id).transition(.opacity)
         if let preview {
-          LoopingPreview(file: preview) { withAnimation(.easeInOut(duration: 0.9)) { showing = true } }
+          LoopingPreview(file: preview, isScene: preview == library.sceneFile(id)) { withAnimation(.easeInOut(duration: 0.9)) { showing = true } }
             .id(preview).opacity(showing ? 1 : 0)
+            .transition(.asymmetric(insertion: .identity, removal: .opacity))
         } else if let live {
           EngineView(engine: live).opacity(showing ? 1 : 0)
         }
@@ -105,13 +107,21 @@ private struct Backdrop: View {
       LinearGradient(colors: [.black.opacity(0.4), .clear], startPoint: .top, endPoint: .init(x: 0.5, y: 0.18))
     }
     .animation(.easeInOut(duration: 0.55), value: id)
-    .task(id: Moment(id: id, browsing: app.isBrowsing)) {
+    .task(id: Moment(id: id, browsing: app.isBrowsing, sharp: id.map(library.sharpened.contains) ?? false)) {
+      if app.isBrowsing, let id, playing == id, let file = library.backdrop(id) {
+        // Something sharper has just been made. Change over without going back to the poster.
+        withAnimation(.easeInOut(duration: 0.9)) { preview = file }
+        live?.stop()
+        live = nil
+        return
+      }
       endPreview()
       guard app.isBrowsing else { return }
       try? await Task.sleep(for: .seconds(1.1))
       guard !Task.isCancelled, let id else { return }
-      if let file = library.preview(id) {
+      if let file = library.backdrop(id) {
         preview = file
+        playing = id
       } else if let film = library.film(id), max(film.width, film.height) <= 4096 {
         // 8K would take gigabytes just for browsing.
         await playLive(film)
@@ -125,9 +135,11 @@ extension Backdrop {
   fileprivate struct Moment: Equatable {
     let id: String?
     let browsing: Bool
+    let sharp: Bool
   }
   fileprivate func endPreview() {
     showing = false
+    playing = nil
     preview = nil
     live?.stop()
     live = nil
@@ -136,6 +148,7 @@ extension Backdrop {
     guard let engine = try? await AssetSource.engine(for: library.video(film)) else { return }
     guard !Task.isCancelled, app.isBrowsing else { return engine.stop() }
     live = engine
+    playing = film.id
     engine.keepsAwake = false
     engine.isMuted = true
     engine.gravity = .resizeAspectFill

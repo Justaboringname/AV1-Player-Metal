@@ -8,7 +8,8 @@ What the owner wants from this app, so that a change fits without asking again.
 
 - One app for the whole way: paste a link, download, browse, play. The Finder is never needed.
 - Films come first. One film fills the window, the others wait in a row below, as on an Apple TV. Sliding through
-  them is fluid, and resting on one plays a quiet preview.
+  them is fluid, and resting on one plays a quiet preview, sharp enough for a full
+  4K screen.
 - The best quality YouTube has is the default, up to 8K HDR.
 - Light on the machine: as much work on the GPU as makes sense, little memory, and memory given back when a film is
   closed. Work nobody can see is not done.

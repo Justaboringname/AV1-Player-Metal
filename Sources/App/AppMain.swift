@@ -20,8 +20,8 @@ final class AppModel {
   var isTyping = false
   /// Previews run only while somebody can see them.
   var isBrowsing: Bool { player == nil && windowIsVisible && appIsActive }
-  private var windowIsVisible = false
-  private var appIsActive = false
+  var windowIsVisible = false
+  var appIsActive = false
   private(set) var notice: String?
   struct Incoming: Identifiable {
     let id = UUID()

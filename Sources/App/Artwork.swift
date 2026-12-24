@@ -112,12 +112,13 @@ struct Poster: View {
   }
 }
 
-/// The small preview copy, playing silently in a loop.
+/// A scene, or a whole film, playing silently in a loop.
 struct LoopingPreview: NSViewRepresentable {
   let file: URL
+  let isScene: Bool
   let onReady: () -> Void
 
-  func makeNSView(context: Context) -> PreviewView { PreviewView(file, onReady) }
+  func makeNSView(context: Context) -> PreviewView { PreviewView(file, isScene, onReady) }
   func updateNSView(_ view: PreviewView, context: Context) {}
   static func dismantleNSView(_ view: PreviewView, coordinator: ()) { view.end() }
 
@@ -126,11 +127,12 @@ struct LoopingPreview: NSViewRepresentable {
     private var ready: NSKeyValueObservation?
     private var loop: NSObjectProtocol?
 
-    init(_ file: URL, _ onReady: @escaping () -> Void) {
+    init(_ file: URL, _ isScene: Bool, _ onReady: @escaping () -> Void) {
       player = AVPlayer(url: file)
       super.init(frame: .zero)
       let layer = AVPlayerLayer(player: player)
       layer.videoGravity = .resizeAspectFill
+      layer.preferredDynamicRange = .standard  // Full HDR behind white text would outshine it.
       self.layer = layer
       wantsLayer = true
       player.isMuted = true
@@ -145,9 +147,11 @@ struct LoopingPreview: NSViewRepresentable {
         player?.play()
       }
       Task { [player] in
-        // Openings are often titles or black. Start inside the film.
-        let length = (try? await player.currentItem?.asset.load(.duration).seconds) ?? 0
-        await player.seek(to: CMTime(seconds: length * 0.2, preferredTimescale: 600))
+        if !isScene {
+          // Openings are often titles or black. Start inside the film.
+          let length = (try? await player.currentItem?.asset.load(.duration).seconds) ?? 0
+          await player.seek(to: CMTime(seconds: length * 0.2, preferredTimescale: 600))
+        }
         player.play()
       }
     }

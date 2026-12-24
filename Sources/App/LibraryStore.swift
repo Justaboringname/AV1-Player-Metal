@@ -34,6 +34,8 @@ struct Film: Codable, Identifiable, Hashable {
     if frameRate > 31 { result.append("\(Int(frameRate.rounded())) 帧") }
     return result
   }
+  /// Every Mac decodes these in hardware.
+  var isLight: Bool { ["H.264", "HEVC"].contains(codec) }
   var isStarted: Bool { position > 5 && position < duration - 10 }
 }
 
@@ -107,16 +109,27 @@ final class LibraryStore {
   func video(_ film: Film) -> URL { folder(film.id).appending(path: film.videoFile) }
   func poster(_ id: String) -> URL { folder(id).appending(path: "poster.jpg") }
   func previewFile(_ id: String) -> URL { folder(id).appending(path: "preview.mp4") }
-  /// Something light to play while browsing: the small copy, or the film when any Mac plays it easily.
+  func sceneFile(_ id: String) -> URL { folder(id).appending(path: "scene.mp4") }
+  /// Pictures for the slider: the small copy, or the film when any Mac plays it easily.
   func preview(_ id: String) -> URL? {
     if FileManager.default.fileExists(atPath: previewFile(id).path) { return previewFile(id) }
-    guard let film = film(id), ["H.264", "HEVC"].contains(film.codec) else { return nil }
-    return video(film)
+    return film(id).flatMap { $0.isLight ? video($0) : nil }
   }
+  /// What plays behind the library: the sharpest that any Mac plays easily.
+  func backdrop(_ id: String) -> URL? {
+    if FileManager.default.fileExists(atPath: sceneFile(id).path) { return sceneFile(id) }
+    if let film = film(id), film.isLight { return video(film) }
+    return preview(id)
+  }
+  /// Films and downloads with something new to play behind the library, so that a backdrop on screen
+  /// can change to it.
+  private(set) var sharpened: Set<String> = []
+  func didSharpen(_ id: String) { sharpened.insert(id) }
   func film(_ id: String?) -> Film? { films.first { $0.id == id } }
 
   func add(_ film: Film) {
     films.removeAll { $0.id == film.id }
+    sharpened.remove(film.id)
     films.insert(film, at: 0)
     changed.insert(film.id)
     save()

@@ -185,6 +185,8 @@ final class DownloadCenter {
     try Task.checkCancellation()  // cancel() has deleted the file.
     try? FileManager.default.removeItem(at: folder.appending(path: "job.json"))
     library.add(film)
+    discard(id)  // Only parts are left, such as those of a format that an earlier version asked for.
+    scenesTried.remove(id)
     announce(film)
   }
 
@@ -210,7 +212,7 @@ final class DownloadCenter {
       try? await Task.sleep(for: .seconds(1))
       guard jobs.contains(where: { $0.id == id }), FileManager.default.fileExists(atPath: file.path) else { return }
       // Copy, because yt-dlp looks for its own file name when a download is resumed.
-      try? FileManager.default.copyItem(at: file, to: folder.appending(path: "preview.mp4"))
+      if (try? FileManager.default.copyItem(at: file, to: folder.appending(path: "preview.mp4"))) != nil { library.didSharpen(id) }
     }
   }
 
@@ -255,7 +257,7 @@ final class DownloadCenter {
     }
   }
 
-  /// Completes films that came from elsewhere, one at a time. Previews wait while a film plays or
+  /// Adds what films still lack, one at a time. Scenes and previews wait while a film plays or
   /// downloads, because both need the processor and the memory more.
   func completeArtwork() {
     guard artwork == nil else { return }
@@ -265,11 +267,15 @@ final class DownloadCenter {
         if let film = library.films.first(where: { needsPoster($0) }) {
           postersTried.insert(film.id)
           await fetchArtwork(film.id)
-        } else if let film = library.films.first(where: { needsPreview($0) }) {
+        } else if let film = library.films.first(where: { needsScene($0) || needsPreview($0) }) {
+          // The scene first: it takes less time, and the backdrop is the larger picture.
+          let scene = needsScene(film)
           if isBusy {
             try? await Task.sleep(for: .seconds(5))
-          } else if await makePreview(film) {
-            previewsTried.insert(film.id)
+          } else if await makeCopy(of: film, scene: scene) {
+            // Remember failures only. The same film may be deleted and downloaded again.
+            if scene, needsScene(film) { scenesTried.insert(film.id) }
+            if !scene, needsPreview(film) { previewsTried.insert(film.id) }
           }
         } else {
           return
@@ -282,9 +288,16 @@ final class DownloadCenter {
   private var isBusy: Bool { running != nil || isPlaying() }
 
   /// Returns false when it had to give way and should be tried again later.
-  private func makePreview(_ film: Film) async -> Bool {
-    let source = library.video(film), target = library.previewFile(film.id)
-    let work = Task { try await PreviewMaker.make(from: source, to: target) }
+  private func makeCopy(of film: Film, scene: Bool) async -> Bool {
+    let source = library.video(film), target = scene ? library.sceneFile(film.id) : library.previewFile(film.id)
+    let work = Task {
+      if scene {
+        try await PreviewMaker.scene(of: film, from: source, to: target)
+        library.didSharpen(film.id)
+      } else {
+        try await PreviewMaker.preview(of: film, from: source, to: target)
+      }
+    }
     let watch = Task {
       while !Task.isCancelled {
         if isBusy || library.film(film.id) == nil { return work.cancel() }
@@ -300,10 +313,16 @@ final class DownloadCenter {
     }
   }
   private var postersTried: Set<String> = []
+  private var scenesTried: Set<String> = []
   private var previewsTried: Set<String> = []
   private func needsPoster(_ film: Film) -> Bool {
     film.page != nil && !postersTried.contains(film.id)
       && (film.channel.isEmpty || !FileManager.default.fileExists(atPath: library.poster(film.id).path))
+  }
+  /// Only for films that are sharper than 720p, the size of the copies made here and of older downloads.
+  private func needsScene(_ film: Film) -> Bool {
+    !scenesTried.contains(film.id) && !film.isLight && max(film.width, film.height) > 1280
+      && !FileManager.default.fileExists(atPath: library.sceneFile(film.id).path)
   }
   private func needsPreview(_ film: Film) -> Bool {
     !previewsTried.contains(film.id) && library.preview(film.id) == nil

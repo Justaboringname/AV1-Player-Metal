@@ -25,6 +25,9 @@ extension Delegate {
     case "move": app.move(Int(words[1])!)
     case "select": app.select(words[1])
     case "play": app.playSelection()
+    case "browse":  // As if somebody were looking, which starts what plays behind the library.
+      app.windowIsVisible = words[1] == "on"
+      app.appIsActive = words[1] == "on"
     case "close": app.closePlayer()
     case "toggle": app.player?.togglePlay()
     case "seek": app.player?.seek(Double(words[1])!)

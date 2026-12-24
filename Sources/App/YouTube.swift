@@ -72,8 +72,9 @@ enum YouTube {
     ]
   }
 
-  /// A small H.264 copy that any Mac decodes in hardware, for hover previews and scrubbing.
-  private static let small = "bv[height<=720][vcodec^=avc1][ext=mp4]"
+  /// A small H.264 copy that any Mac decodes in hardware, for the backdrop while the film is on its way
+  /// and for the slider. 1080p is the most that YouTube has in H.264.
+  private static let small = "bv[height<=1080][vcodec^=avc1][ext=mp4]"
 
   /// The preview comes first in the same request, so it is ready long before the film.
   static func film(_ id: String, quality: Quality, to folder: URL, cookies: URL?, safariLogin: Bool) -> [String] {

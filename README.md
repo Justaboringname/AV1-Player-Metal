@@ -46,7 +46,7 @@ AVPlayer plays everything macOS can decode. Other AV1 takes this path:
 
 GPU prediction and deblocking apply to 8-bit and 10-bit 4:2:0, with results bit-identical to the CPU. 4:4:4 and 12-bit are not supported.
 
-The player does only the work that can be seen. When half the width and height is all the screen can show, as with 8K on a 4K display, pictures are scaled while they are packed. A covered window stops decoding and keeps the sound. The library shows 720p copies, which `ffmpeg` makes in the background for films that came without one.
+The player does only the work that can be seen. When half the width and height is all the screen can show, as with 8K on a 4K display, pictures are scaled while they are packed. A covered window stops decoding and keeps the sound. The backdrop of the library plays half a minute of the film in up to 4K HEVC, which every Mac decodes in hardware. `ffmpeg` cuts it out in the background, in up to 95 MB per film; H.264 and HEVC films need none and play themselves. The slider uses a small copy of the whole film, which comes with the download or is made the same way.
 
 One 7680 × 4050, 59.94 fps HLG film on an M1 Pro with 16 GB, scaled for a 4K display:
 

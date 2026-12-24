@@ -32,7 +32,7 @@ struct LibraryCheck {
     }
     let tests = [
       ("tags", tags), ("repeats", repeats), ("interrupted", interrupted), ("late poster", latePoster), ("import and download", importAndDownload), ("trash", trash), ("damage", damage), ("download", download),
-      ("many", many), ("cancel", cancel), ("cancel late", cancelLate), ("again", again), ("safari", safari), ("same link", sameLink), ("quit", quit),
+      ("early", early), ("many", many), ("scene", scene), ("scene again", sceneAgain), ("no scene", noScene), ("cancel", cancel), ("cancel late", cancelLate), ("again", again), ("safari", safari), ("same link", sameLink), ("quit", quit),
     ]
     let chosen = CommandLine.arguments.dropFirst()
     for (name, test) in tests where chosen.isEmpty || chosen.contains(name) {
@@ -285,6 +285,120 @@ struct LibraryCheck {
     expect(announced == [first], "announced \(announced)")
     expect(Offline.asked > 0, "the network was not replaced")
     if case .alreadyHere = downloads.add("https://youtu.be/\(first)", quality: .best) {} else { expect(false, "the film was downloaded twice") }
+  }
+
+  /// The small copy arrives while the film is on screen as a download. The backdrop has to hear of it.
+  static func early(_ folder: URL) async throws {
+    let library = LibraryStore(), downloads = center(library)
+    try hold(folder)
+    add(first, to: downloads)
+    await wait("news of the small copy") { library.sharpened.contains(first) }
+    expect(!downloads.jobs.isEmpty && library.backdrop(first) == library.previewFile(first), "the backdrop does not use the small copy")
+    try release(folder)
+    await wait("the download") { downloads.jobs.isEmpty }
+    expect(!library.sharpened.contains(first), "news of a scene would go unnoticed")
+  }
+
+  /// Writes a film that needs a scene. Returns nil without an ffmpeg that can.
+  static func heavy(_ folder: URL, _ name: String, size: String, hdr: Bool = false) throws -> URL? {
+    guard let ffmpeg = YouTube.find("ffmpeg") else { return nil }
+    let file = folder.appending(path: name + ".mp4"), process = Process()
+    process.executableURL = ffmpeg
+    process.arguments = [
+      "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=\(size):r=30:d=4", "-pix_fmt", hdr ? "yuv420p10le" : "yuv420p",
+      "-c:v", "libsvtav1", "-preset", "12", "-svtav1-params",
+      hdr ? "color-primaries=9:transfer-characteristics=18:matrix-coefficients=9" : "color-primaries=1:transfer-characteristics=1:matrix-coefficients=1",
+      file.path,
+    ]
+    process.environment = ["SVT_LOG": "1"]
+    process.standardError = FileHandle.nullDevice
+    try process.run()
+    process.waitUntilExit()
+    return process.terminationStatus == 0 ? file : nil
+  }
+
+  /// A film with only a small copy gets a sharp scene for the backdrop, once, and keeps the copy.
+  static func scene(_ folder: URL) async throws {
+    for (name, size, hdr, width, height) in [("wide", "1920x1080", false, 1920.0, 1080.0), ("huge", "4100x2164", true, 3840, 2026), ("tall", "1080x1920", false, 1080, 1920)] {
+      guard let file = try heavy(folder, name, size: size, hdr: hdr) else { return print("  no ffmpeg with SVT-AV1: skipped") }
+      var library = LibraryStore()
+      expect(await library.bringIn([file], move: false).isEmpty, "\(name) was refused")
+      guard let film = library.films.first(where: { $0.title == name }) else { return expect(false, "\(name) is missing") }
+      let copy = library.previewFile(film.id), scene = library.sceneFile(film.id)
+      try Data("small copy".utf8).write(to: copy)
+      expect(library.backdrop(film.id) == copy, "\(name): nothing to show before the scene")
+      var downloads = center(library)
+      await wait("the scene of \(name)") { library.sharpened.contains(film.id) }
+      let facts = try await MediaFacts.read(scene)
+      expect(facts.codec == "HEVC" && abs(facts.size.width - width) < 2 && facts.size.height == height, "\(name): \(facts)")
+      expect(facts.dynamicRange == (hdr ? "HDR" : "SDR"), "\(name): \(facts.dynamicRange)")
+      expect(abs(facts.duration - 3.2) < 0.2, "\(name): \(facts.duration) seconds")
+      expect(library.backdrop(film.id) == scene && library.preview(film.id) == copy, "\(name): the wrong copy is used")
+      expect(try Data(contentsOf: copy) == Data("small copy".utf8), "\(name): the small copy was replaced")
+      expect(!contents(library.folder(film.id)).contains { $0.hasPrefix("part-") }, "\(name): left behind \(contents(library.folder(film.id)))")
+      // The next launch has nothing to do.
+      library = LibraryStore()
+      downloads = center(library)
+      for _ in 0..<50 {
+        try await Task.sleep(for: .milliseconds(10))
+        if contents(library.folder(film.id)).contains(where: { $0.hasPrefix("part-") }) { return expect(false, "\(name): made again") }
+      }
+      _ = downloads
+    }
+  }
+
+  /// A film that was deleted and downloaded again gets its scene again. Parts of another format, which
+  /// an earlier version asked for, do not stay.
+  static func sceneAgain(_ folder: URL) async throws {
+    guard let file = try heavy(folder, "heavy", size: "1920x1080") else { return }
+    try files.removeItem(at: folder.appending(path: "film.mp4"))
+    try files.moveItem(at: file, to: folder.appending(path: "film.mp4"))
+    let library = LibraryStore(), downloads = center(library)
+    library.recycle = { url, done in
+      try? files.removeItem(at: url)
+      done(nil)
+    }
+    for time in ["first", "second"] {
+      try files.createDirectory(at: library.folder(first), withIntermediateDirectories: true)
+      try Data("old".utf8).write(to: library.folder(first).appending(path: "part-136.mp4"))
+      add(first, to: downloads)
+      await wait("the \(time) scene") { downloads.jobs.isEmpty && library.sharpened.contains(first) }
+      expect(contents(library.folder(first)) == ["film.json", "preview.mp4", "scene.mp4", "video.mp4"], "\(time): \(contents(library.folder(first)))")
+      if let film = library.film(first) { library.remove(film) }
+      await wait("the film to go") { library.film(first) == nil && !files.fileExists(atPath: library.folder(first).path) }
+    }
+  }
+
+  /// Without a scene, the backdrop keeps what it had.
+  static func noScene(_ folder: URL) async throws {
+    guard let file = try heavy(folder, "damaged", size: "1920x1080"), let small = try heavy(folder, "small", size: "1280x720") else { return }
+    let library = LibraryStore()
+    expect(await library.bringIn([file, small, folder.appending(path: "film.mp4")], move: false).isEmpty, "a film was refused")
+    for film in library.films where film.title != "film" { try Data("small copy".utf8).write(to: library.previewFile(film.id)) }
+    guard let damaged = library.films.first(where: { $0.title == "damaged" }), let light = library.films.first(where: { $0.title == "film" }) else {
+      return expect(false, "a film is missing")
+    }
+    let video = library.video(damaged), bytes = try Data(contentsOf: video)
+    try Data(count: bytes.count).write(to: video)
+    let downloads = center(library)
+    try await Task.sleep(for: .seconds(1.5))
+    expect(library.backdrop(damaged.id) == library.previewFile(damaged.id), "damaged: the old copy is not used")
+    expect(library.backdrop(light.id) == library.video(light), "a film that every Mac plays is not used itself")
+    for film in library.films {
+      expect(!contents(library.folder(film.id)).contains { $0.hasPrefix("part-") || $0 == "scene.mp4" }, "\(film.title): \(contents(library.folder(film.id)))")
+    }
+    // Playing goes first.
+    try bytes.write(to: video)
+    var playing = true
+    let again = center(library)
+    again.isPlaying = { playing }
+    for _ in 0..<50 {
+      try await Task.sleep(for: .milliseconds(20))
+      if contents(library.folder(damaged.id)).contains(where: { $0.hasPrefix("part-") || $0 == "scene.mp4" }) { return expect(false, "a scene is made while a film plays") }
+    }
+    playing = false
+    await wait("the scene after playing") { library.sharpened.contains(damaged.id) }
+    _ = downloads
   }
 
   /// A download must notice every time that yt-dlp has ended.

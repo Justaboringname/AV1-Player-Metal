@@ -34,7 +34,8 @@ d send key escape; sleep 1; d shot .build/verify/library.png     # then look at 
 ```
 
 `send` takes the commands in `Tests/InterfaceRemote.swift`. Add one there when a change cannot be reached.
-Wait a second after an action before `shot`, or it shows the middle of an animation.
+Wait a second after an action before `shot`, or it shows the middle of an animation. The library shows only
+posters, because nobody looks at the hidden window; `browse on` plays what is behind them.
 
 ## 3. Try to break it
 
