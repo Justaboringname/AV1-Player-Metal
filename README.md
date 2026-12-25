@@ -1,10 +1,26 @@
-<img src="Assets/Icon.png" width="112" alt="AV1 Player icon">
+<div align="center">
 
-# AV1 Player
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="Assets/readme/hero-dark.svg">
+  <img src="Assets/readme/hero-light.svg" width="100%" alt="AV1 Player, a macOS app for Apple Silicon. Download, keep and play YouTube, up to 8K60 HDR with no AV1 hardware decoder. dav1d on the CPU does entropy decoding, intra prediction and transforms; Metal on the GPU does inter prediction, deblocking and P010 packing; both write into one picture.">
+</picture>
 
-[简体中文](README.zh-CN.md)
+<br>
 
-One app that downloads YouTube videos, keeps them in a library and plays them. Paste a link and the film is saved in the best quality available, up to 8K HDR. Slide through the library, pause on a film to preview it, press Return to play. Macs without an AV1 hardware decoder (M1 and M2 families) play 8K60 too, with the work split between dav1d and Metal. The interface is in Simplified Chinese.
+[![License: BSD 2-Clause](https://img.shields.io/badge/license-BSD%202--Clause-788c5d?style=flat-square)](LICENSE)
+![macOS 26+](https://img.shields.io/badge/macOS-26%2B-788c5d?style=flat-square)
+![Swift · Metal](https://img.shields.io/badge/code-Swift%20%C2%B7%20Metal-788c5d?style=flat-square)
+![AV1 up to 8K60 HDR](https://img.shields.io/badge/AV1-8K60%20HDR-d97757?style=flat-square)
+
+**English** · [简体中文](README.zh-CN.md)
+
+</div>
+
+_Last updated: 2026-12-26_
+
+<img src="Assets/Icon.png" width="112" align="right" alt="AV1 Player icon">
+
+**AV1 Player** is one app that downloads YouTube videos, keeps them in a library and plays them. Paste a link and the film is saved in the best quality available, up to 8K HDR. Slide through the library, pause on a film to preview it, press Return to play. Macs without an AV1 hardware decoder (M1 and M2 families) play 8K60 too, with the work split between dav1d and Metal. The interface is in Simplified Chinese.
 
 ## Build
 
@@ -49,6 +65,11 @@ GPU prediction and deblocking apply to 8-bit and 10-bit 4:2:0, with results bit-
 The player does only the work that can be seen. When half the width and height is all the screen can show, as with 8K on a 4K display, pictures are scaled while they are packed. A covered window stops decoding and keeps the sound. The backdrop of the library plays half a minute of the film in up to 4K HEVC, which every Mac decodes in hardware. `ffmpeg` cuts it out in the background, in up to 95 MB per film; H.264 and HEVC films need none and play themselves. The slider uses a small copy of the whole film, which comes with the download or is made the same way.
 
 One 7680 × 4050, 59.94 fps HLG film on an M1 Pro with 16 GB, scaled for a 4K display:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="Assets/readme/power-dark.svg">
+  <img src="Assets/readme/power-light.svg" width="100%" alt="Version 1.3 against version 2.1 on that film. Whole Mac: 42.5 W to 30.4 W. CPU: 6.0 to 2.9 cores. Memory: 6.7 GB to 2.0 GB.">
+</picture>
 
 | | Version 1.3 | Version 2.1 |
 | --- | --- | --- |

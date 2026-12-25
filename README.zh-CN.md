@@ -1,10 +1,26 @@
-<img src="Assets/Icon.png" width="112" alt="AV1 Player 图标">
+<div align="center">
 
-# AV1 Player
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="Assets/readme/hero-dark.svg">
+  <img src="Assets/readme/hero-light.svg" width="100%" alt="AV1 Player：Apple 芯片 Mac 上的 YouTube 下载、片库和播放器，没有 AV1 硬件解码器也能播 8K60 HDR。dav1d 在 CPU 上做熵解码、帧内预测和逆变换，Metal 在 GPU 上做帧间预测、去块滤波和 P010 打包，两边写进同一幅画面。">
+</picture>
 
-[English](README.md)
+<br>
 
-一个 App 管完 YouTube 视频的下载、片库和播放。粘贴链接，视频会以最高画质（最高 8K HDR）直接存进片库；左右滑动选片，停一下就开始预览，回车播放。没有 AV1 硬件解码器的 Mac（M1、M2 系列）也能播 8K60：解码由 dav1d 和 Metal 分工完成。
+[![许可：BSD 2-Clause](https://img.shields.io/badge/license-BSD%202--Clause-788c5d?style=flat-square)](LICENSE)
+![macOS 26+](https://img.shields.io/badge/macOS-26%2B-788c5d?style=flat-square)
+![Swift · Metal](https://img.shields.io/badge/code-Swift%20%C2%B7%20Metal-788c5d?style=flat-square)
+![AV1 最高 8K60 HDR](https://img.shields.io/badge/AV1-8K60%20HDR-d97757?style=flat-square)
+
+[English](README.md) · **简体中文**
+
+</div>
+
+_最后更新：2026-12-26_
+
+<img src="Assets/Icon.png" width="112" align="right" alt="AV1 Player 图标">
+
+**AV1 Player**：一个 App 管完 YouTube 视频的下载、片库和播放。粘贴链接，视频会以最高画质（最高 8K HDR）直接存进片库；左右滑动选片，停一下就开始预览，回车播放。没有 AV1 硬件解码器的 Mac（M1、M2 系列）也能播 8K60：解码由 dav1d 和 Metal 分工完成。
 
 ## 构建
 
@@ -50,6 +66,11 @@ GPU 预测和去块用于 8 位和 10 位 4:2:0，结果与 CPU 逐位相同。�
 看不见的工作一律不做。屏幕只能显示一半宽高时（例如在 4K 屏上看 8K），打包时就顺便缩小。窗口被挡住时停止解码，声音继续。片库背景播放的是从片子里截出的半分钟片段，最高 4K，HEVC 格式，所有 Mac 都能硬件解码；由 `ffmpeg` 在后台生成，每部最多占 95 MB。H.264 和 HEVC 的片子不用截，直接播放本身。进度条的缩略图用整部片的小副本，随下载附带，没有的也在后台生成。
 
 16 GB 的 M1 Pro 播放一条 7680 × 4050、59.94 fps、HLG 的片子，按 4K 屏幕缩放：
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="Assets/readme/power-dark.svg">
+  <img src="Assets/readme/power-light.svg" width="100%" alt="同一条片子，1.3 版对 2.1 版。整机功耗 42.5 W 降到 30.4 W，CPU 6.0 核降到 2.9 核，内存 6.7 GB 降到 2.0 GB。">
+</picture>
 
 | | 1.3 版 | 2.1 版 |
 | --- | --- | --- |

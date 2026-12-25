@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="420" viewBox="0 0 1280 420" role="img" aria-labelledby="t">
+<title id="t">AV1 Player: downloads YouTube videos, keeps them in a library and plays them, up to 8K60 HDR. dav1d on the CPU does entropy decoding, intra prediction and inverse transforms; Metal on the GPU does inter prediction, deblocking and P010 packing; both write into one picture.</title>
+<style>
+.sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.tx { fill: #ecece8; }
+.mu { fill: #9b9a94; }
+.clay { fill: #d97757; }
+.sage { fill: #9bb07c; }
+.eyebrow { font-size: 22px; letter-spacing: 4px; }
+.title { font-weight: 700; letter-spacing: -1.5px; }
+.tag { font-size: 28px; }
+.node { font-size: 24px; font-weight: 600; }
+.sub { font-size: 22px; }
+.cap { font-size: 22px; }
+.small { font-size: 20px; }
+.num { font-variant-numeric: tabular-nums; }
+.hdr { font-size: 20px; }
+.row { font-size: 24px; }
+.val { font-size: 22px; }
+</style>
+<rect x="0.5" y="0.5" width="1279" height="419" rx="20" fill="#181818" stroke="#2f2f2f" stroke-width="1"/>
+<text class="mono eyebrow mu" x="72" y="104">MACOS · APPLE SILICON</text>
+<text class="sans title tx" x="68" y="190" style="font-size:76px">AV1 Player</text>
+<text class="sans tag mu" x="72" y="250">Download, keep and play YouTube.</text>
+<text class="sans tag mu" x="72" y="290">8K60 HDR, no AV1 hardware needed.</text>
+<text class="sans tag mu" x="72" y="330">dav1d and Metal share the work.</text>
+<g fill="none" stroke="#5a5955" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+<path d="M828 210 H840 C862 210 862 118 884 118"/>
+<path d="M828 210 H840 C862 210 862 302 884 302"/>
+<path d="M1050 164 V256"/>
+</g>
+<rect x="668" y="164" width="160" height="92" rx="14" fill="#212121" stroke="#333332" stroke-width="1.5"/>
+<circle cx="690" cy="196" r="5" fill="#9bb07c"/>
+<text class="sans node tx" x="704" y="204">AV1</text>
+<text class="sans sub mu" x="704" y="236">up to 8K60</text>
+<rect x="884" y="72" width="332" height="92" rx="14" fill="#212121" stroke="#333332" stroke-width="1.5"/>
+<circle cx="906" cy="104" r="5" fill="#9bb07c"/>
+<text class="sans node tx" x="920" y="112">dav1d · CPU</text>
+<text class="sans sub mu" x="920" y="144">entropy, intra, transforms</text>
+<rect x="884" y="256" width="332" height="92" rx="14" fill="#212121" stroke="#333332" stroke-width="1.5"/>
+<circle cx="906" cy="288" r="5" fill="#d97757"/>
+<text class="sans node tx" x="920" y="296">Metal · GPU</text>
+<text class="sans sub mu" x="920" y="328">inter, deblock, P010</text>
+<text class="mono small mu" x="1072" y="218">one picture</text>
+</svg>

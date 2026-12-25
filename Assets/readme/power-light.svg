@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="396" viewBox="0 0 1280 396" role="img" aria-labelledby="t">
+<title id="t">One 7680 by 4050, 59.94 fps HLG film on an M1 Pro, version 1.3 against version 2.1. Whole Mac 42.5 W to 30.4 W, CPU 6.0 cores to 2.9 cores, memory 6.7 GB to 2.0 GB.</title>
+<style>
+.sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.tx { fill: #1f1e1c; }
+.mu { fill: #6f6d66; }
+.clay { fill: #b3532f; }
+.sage { fill: #5f7347; }
+.eyebrow { font-size: 22px; letter-spacing: 4px; }
+.title { font-weight: 700; letter-spacing: -1.5px; }
+.tag { font-size: 28px; }
+.node { font-size: 24px; font-weight: 600; }
+.sub { font-size: 22px; }
+.cap { font-size: 22px; }
+.small { font-size: 20px; }
+.num { font-variant-numeric: tabular-nums; }
+.hdr { font-size: 20px; }
+.row { font-size: 24px; }
+.val { font-size: 22px; }
+</style>
+<rect x="0.5" y="0.5" width="1279" height="395" rx="20" fill="#faf9f5" stroke="#e6e3d9" stroke-width="1"/>
+<text class="sans hdr mu" x="56" y="64">8K60 HLG on an M1 Pro</text>
+<text class="sans hdr mu" x="300" y="64">version</text>
+<text class="sans hdr mu" x="420" y="64">lower is better; each group has its own scale</text>
+<line x1="56" y1="82.5" x2="1224" y2="82.5" stroke="#e6e3d9" stroke-width="1"/>
+<text class="sans row tx" x="56" y="142">Whole Mac</text>
+<text class="mono val mu num" x="300" y="122">1.3</text>
+<rect x="420" y="101" width="600.0" height="26" rx="4" fill="#5f7347"/>
+<text class="mono val tx num" x="1036.0" y="122">42.5 W</text>
+<text class="mono val mu num" x="300" y="160">2.1</text>
+<rect x="420" y="139" width="429.2" height="26" rx="4" fill="#b3532f"/>
+<text class="mono val tx num" x="865.2" y="160">30.4 W</text>
+<line x1="56" y1="186.5" x2="1224" y2="186.5" stroke="#ebe8df" stroke-width="1"/>
+<text class="sans row tx" x="56" y="240">CPU</text>
+<text class="mono val mu num" x="300" y="220">1.3</text>
+<rect x="420" y="199" width="600.0" height="26" rx="4" fill="#5f7347"/>
+<text class="mono val tx num" x="1036.0" y="220">6.0 cores</text>
+<text class="mono val mu num" x="300" y="258">2.1</text>
+<rect x="420" y="237" width="290.0" height="26" rx="4" fill="#b3532f"/>
+<text class="mono val tx num" x="726.0" y="258">2.9 cores</text>
+<line x1="56" y1="284.5" x2="1224" y2="284.5" stroke="#ebe8df" stroke-width="1"/>
+<text class="sans row tx" x="56" y="338">Memory</text>
+<text class="mono val mu num" x="300" y="318">1.3</text>
+<rect x="420" y="297" width="600.0" height="26" rx="4" fill="#5f7347"/>
+<text class="mono val tx num" x="1036.0" y="318">6.7 GB</text>
+<text class="mono val mu num" x="300" y="356">2.1</text>
+<rect x="420" y="335" width="179.1" height="26" rx="4" fill="#b3532f"/>
+<text class="mono val tx num" x="615.1" y="356">2.0 GB</text>
+</svg>
