@@ -1,6 +1,6 @@
 # AV1 Player
 
-_Last updated: 2026-12-24_
+_Last updated: 2026-12-27_
 
 One macOS app that downloads YouTube videos, keeps them in a library and plays them, up to 8K60 HDR on Macs without
 an AV1 hardware decoder. Swift and SwiftUI, with dav1d and Metal for decoding. Features, build steps and how the
@@ -35,3 +35,6 @@ decoder works: `README.md`.
   efficiency cores changed nothing. 8-bit 4K60 stays at about 22 W either way.
 - `Process.waitUntilExit()` can miss the end of a process and wait forever. Use `terminationHandler`.
 - `actool` accepts absolute paths only.
+- SwiftUI ignores clicks on whatever lies within a scroll view's `contentMargins`. Use padding inside the content.
+- `scrollPosition(id:)` drops a change that comes while the view still scrolls, and `LazyHStack` misplaces its views
+  when the spacing is negative. The row of films therefore scrolls to distances it works out itself.

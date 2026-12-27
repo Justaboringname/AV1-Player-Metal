@@ -47,6 +47,7 @@ Use what the change touches, then its neighbors:
 | Downloads | `d hold`, then cancel, start the same film again, queue others, `quit` or `kill` half way and `start`; `d calls` shows what yt-dlp was asked; `touch .build/verify/stage/refuse` for the login error; 60 downloads in a row |
 | Library files | `quit`, damage `library.json`, a `film.json` or both, `start` |
 | Playback | seek past both ends, `skip` many times quickly, `speed 2`, close while it is still opening, play the next film at once |
+| The row of films | `click X Y` (points from the top left) on the next card, on the edge of the one before and on the selected one, `click X Y 2`; `wheel X Y -300`, also with a key or a click right after it. The row must stop at the selected card |
 | Views | `size 860 540` and `size 1900 1000`; no films, one, and many; a long title |
 
 The clips have no sound. To check volume or mute, make one with ffmpeg's `anullsrc`, so nothing is ever heard.

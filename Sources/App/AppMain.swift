@@ -12,10 +12,6 @@ final class AppModel {
   let downloads: DownloadCenter
   var player: PlayerModel?
   private(set) var selection: String?
-  /// Follows the scroll view, which reports the card at its leading edge.
-  var scrolled: String? {
-    didSet { if let scrolled, scrolled != selection { selection = scrolled } }
-  }
   /// The link field has the keyboard.
   var isTyping = false
   /// Previews run only while somebody can see them.
@@ -60,8 +56,7 @@ final class AppModel {
     downloads.jobs.map(\.id).filter { library.film($0) == nil } + library.films.map(\.id)
   }
   func select(_ id: String) {
-    selection = id
-    withAnimation(.smooth(duration: 0.45)) { scrolled = id }
+    if selection != id { selection = id }
   }
   func move(_ step: Int) {
     guard let i = order.firstIndex(where: { $0 == selection }) else { return selectSomething() }

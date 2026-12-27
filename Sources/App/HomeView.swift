@@ -283,41 +283,105 @@ private struct JobHeadline: View {
 
 // MARK: Shelf
 
+/// A row of cards. The selected one always comes to rest at the left margin, even the last one.
 struct Shelf: View {
   static let margin: CGFloat = 52
+  static let gap: CGFloat = 22
+  static let step = Card.width + gap
   @Environment(LibraryStore.self) private var library
   @Environment(DownloadCenter.self) private var downloads
   @Environment(AppModel.self) private var app
+  @State private var position = ScrollPosition()
+  @State private var motion = Motion()
 
   var body: some View {
-    @Bindable var app = app
+    let order = app.order
     GeometryReader { area in
       ScrollView(.horizontal) {
-        LazyHStack(spacing: 22) {
+        LazyHStack(spacing: Self.gap) {
           // One list: a finished download turns into its film in place.
-          ForEach(app.order, id: \.self) { id in
+          ForEach(order, id: \.self) { id in
             let film = library.film(id), job = film == nil ? downloads.jobs.first { $0.id == id } : nil
             Card(id: id, title: film?.title ?? job.map { $0.title.isEmpty ? "正在读取…" : $0.title } ?? "",
               selected: app.selection == id, film: film, job: job)
-              .onTapGesture {
-                if let film, app.selection == id { app.play(film) } else { app.select(id) }
-              }
+              .onTapGesture { click(id) }
               .contextMenu { if let film { FilmMenu(film: film) } }
           }
         }
-        .scrollTargetLayout()
         .padding(.vertical, 22)
+        // Not contentMargins: SwiftUI ignores clicks on cards that lie within them.
+        .padding(.leading, Self.margin)
+        .padding(.trailing, max(Self.margin, area.size.width - Card.width - Self.margin))
       }
-      // The selected card always comes to rest at the left edge, even the last one.
-      .contentMargins(.leading, Self.margin, for: .scrollContent)
-      .contentMargins(.trailing, max(Self.margin, area.size.width - Card.width - Self.margin), for: .scrollContent)
-      .scrollTargetBehavior(.viewAligned)
-      .scrollPosition(id: $app.scrolled, anchor: .leading)
+      .scrollTargetBehavior(WholeCards())
+      // By distance, not by ID: SwiftUI drops a change of ID that comes while the row is still moving.
+      .scrollPosition($position)
+      .onScrollPhaseChange { _, phase in
+        motion.isHeld = phase == .tracking || phase == .interacting
+        if motion.isHeld { motion.byHand = true }
+        settle()
+      }
+      .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.x } action: { _, x in
+        motion.offset = x
+        if motion.byHand, order.indices.contains(motion.nearest) { app.select(order[motion.nearest]) }
+        settle()
+      }
+      .onChange(of: Place(id: app.selection, index: order.firstIndex { $0 == app.selection }), initial: true) { old, new in
+        guard let i = new.index, !(motion.byHand && i == motion.nearest) else { return }
+        motion.byHand = false
+        rest(at: i, animated: old.id != new.id)  // A card that only got new neighbors stays where it is.
+        settle()
+      }
       .scrollIndicators(.never)
       .scrollClipDisabled()
     }
     .frame(height: Card.height + 78)
     .padding(.bottom, 12)
+  }
+  /// Selects a film, or plays the one that is selected already.
+  private func click(_ id: String) {
+    // The first click of a double click slides the row, so the second may land on a neighbor. It still means the film
+    // that the first one selected, if it did: in a window in the background, the first click only activates.
+    var isSecond = false
+    if let event = NSApp.currentEvent, event.type == .leftMouseUp, event.clickCount > 1 {
+      isSecond = event.timestamp - motion.clicked < 2 * NSEvent.doubleClickInterval
+    }
+    if app.selection == id || isSecond { return app.playSelection() }
+    motion.clicked = ProcessInfo.processInfo.systemUptime
+    app.select(id)
+  }
+  private func rest(at index: Int, animated: Bool = true) {
+    withAnimation(animated ? .smooth(duration: 0.45) : nil) { position.scrollTo(x: CGFloat(index) * Self.step) }
+  }
+  /// A key during a swipe, or a wheel that stops between two cards, can leave the row beside the selection. Once
+  /// nothing moves any more, put that right.
+  private func settle() {
+    motion.check?.cancel()
+    motion.check = Task {
+      try? await Task.sleep(for: .milliseconds(150))
+      guard !Task.isCancelled, !motion.isHeld else { return }
+      motion.byHand = false  // Resizing the window can move the row too, and must not change the selection.
+      guard let i = app.order.firstIndex(where: { $0 == app.selection }), abs(motion.offset - CGFloat(i) * Self.step) > 1 else { return }
+      rest(at: i)
+    }
+  }
+  /// Where the row is and who moves it. A class, because none of this has to draw the row again.
+  @MainActor private final class Motion {
+    var offset: CGFloat = 0
+    var isHeld = false  // fingers are on it
+    var byHand = false  // moving by hand, or still running on from it, so the selection follows
+    var clicked: TimeInterval = 0  // when a click last selected a film
+    var check: Task<Void, Never>?
+    var nearest: Int { Int((offset / Shelf.step).rounded()) }
+  }
+  private struct Place: Equatable {
+    let id: String?
+    let index: Int?
+  }
+  private struct WholeCards: ScrollTargetBehavior {
+    func updateTarget(_ target: inout ScrollTarget, context: TargetContext) {
+      target.rect.origin.x = (target.rect.minX / Shelf.step).rounded() * Shelf.step
+    }
   }
 }
 

@@ -14,6 +14,11 @@ extension Delegate {
       window.collectionBehavior = [.stationary, .ignoresCycle, .canJoinAllSpaces]
       window.orderBack(nil)
     }
+    // SwiftUI ignores clicks unless the app is active and its window is the key window. A hidden one never is.
+    for (owner, name): (AnyClass, String) in [(NSWindow.self, "isKeyWindow"), (NSApplication.self, "isActive")] {
+      guard let method = class_getInstanceMethod(owner, NSSelectorFromString(name)) else { continue }
+      method_setImplementation(method, imp_implementationWithBlock({ _ in true } as @convention(block) (AnyObject) -> Bool))
+    }
     DistributedNotificationCenter.default().addObserver(forName: .init("av1.remote"), object: nil, queue: .main) { note in
       let words = (note.object as? String ?? "").split(separator: " ").map(String.init)
       MainActor.assumeIsolated { Self.perform(words) }
@@ -53,6 +58,39 @@ extension Delegate {
         window.sendEvent(NSEvent.keyEvent(
           with: type, location: .zero, modifierFlags: code > 122 ? [.function, .numericPad] : [], timestamp: ProcessInfo.processInfo.systemUptime,
           windowNumber: window.windowNumber, context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)!)
+      }
+    case "click", "coldclick":  // click X Y [COUNT], in points from the top left. Through the app, like a real mouse.
+      let n = words.dropFirst().compactMap(Double.init)
+      guard let window = NSApp.windows.first(where: { $0.canBecomeKey }), let height = window.contentView?.bounds.height else { return }
+      func post(_ type: NSEvent.EventType, _ count: Int) {
+        NSApp.postEvent(NSEvent.mouseEvent(
+          with: type, location: NSPoint(x: n[0], y: height - n[1]), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+          windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: count, pressure: type == .leftMouseDown ? 1 : 0)!, atStart: false)
+      }
+      // The first click in a window that is not active only activates it. "coldclick" shows that.
+      if words[0] == "click" { window.becomeKey() } else { window.resignKey() }
+      Task {
+        post(.mouseMoved, 0)
+        for count in 1...(n.count > 2 ? Int(n[2]) : 1) {
+          try? await Task.sleep(for: .milliseconds(80))
+          post(.leftMouseDown, count)
+          try? await Task.sleep(for: .milliseconds(40))
+          post(.leftMouseUp, count)
+        }
+      }
+    case "wheel":  // wheel X Y PIXELS: scroll sideways over a point, as on a trackpad. Negative goes right.
+      let n = words.dropFirst().compactMap(Double.init)
+      guard let window = NSApp.windows.first(where: { $0.canBecomeKey }), let height = window.contentView?.bounds.height,
+        let target = window.contentView?.superview?.hitTest(NSPoint(x: n[0], y: height - n[1]))
+      else { return }
+      Task {
+        for (phase, share) in [(1, 0.1), (2, 0.4), (2, 0.4), (2, 0.1), (4, 0)] as [(Int64, Double)] {  // began, changed, ended
+          guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: 0, wheel2: Int32(n[2] * share), wheel3: 0) else { return }
+          event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+          event.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+          if let event = NSEvent(cgEvent: event) { target.scrollWheel(with: event) }
+          try? await Task.sleep(for: .milliseconds(16))
+        }
       }
     case "quit": NSApp.terminate(nil)
     case "shot":
